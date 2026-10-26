@@ -930,12 +930,12 @@
         </div>
       </div>
       <div class="biz-card animate delay-3" style="margin-top:20px">
-        <h3>🦆 对照美团鸭觅</h3>
+        <h3>🔄 餐后反馈闭环与北极星指标</h3>
         <ul>
-          <li>鸭觅回答"该信谁"：筛选并问责推荐官，结论压缩成几把金勺子。</li>
-          <li>FoodMCP 回答"凭什么信"：不选人，把信任押在证据上，每条结论都能追到原视频的那一秒。</li>
-          <li>形态互换以后，两者断在同一个地方：数据层拿不到餐后反馈。所以 FoodMCP 加了回写工具 report_dining_outcome，让 Agent 代收餐后反馈；接下来缺的是真实使用。</li>
-          <li>机制对照与形态互换的思想实验见 PORTFOLIO 第七章。</li>
+          <li><strong>可核对率（领先指标）</strong>：返回给 Agent 的结论中，原话通过字幕校验且能定位到原视频具体秒数的比例。</li>
+          <li><strong>北极星指标（结果可信）</strong>：食客照着推荐去吃之后没有踩雷的比例（按一顿饭计）。</li>
+          <li><strong>Agent 代收餐后反馈</strong>：通过 <code>report_dining_outcome</code> 工具把食客感受挂在具体的 UP 主说法（<code>review_id</code>）上，持续计算每位 UP 主在各菜系上的一致率。</li>
+          <li>完整三层可信模型与产品形态推演见 PORTFOLIO 第六、七章。</li>
         </ul>
       </div>
     </div>

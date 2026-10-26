@@ -21,7 +21,7 @@ B站美食探店视频信息丰富，却无法按"菜品维度"检索。用户�
 
 > 不假设 UP 主更诚实，而是让每个判断都可以被核对、被反驳、被计数。FoodMCP 不输出平均分，只输出证据的分布（孤证 / 共识 / 争议）；负面结论要求原话可核对。
 
-对照：美团孵化的鸭觅回答"该信谁"（筛选并问责推荐官），FoodMCP 回答"凭什么信"（可核对的证据）。详见 [PORTFOLIO](PORTFOLIO.md) 第六、七章。
+详见 [PORTFOLIO](PORTFOLIO.md) 第六章的三层可信模型与证据设计。
 
 ## 🏗️ 技术架构亮点
 
@@ -63,7 +63,7 @@ B站美食探店视频信息丰富，却无法按"菜品维度"检索。用户�
 
 | 文件 | 内容 |
 |------|------|
-| [PORTFOLIO.md](PORTFOLIO.md) | 产品设计白皮书（可信模型 + 鸭觅对照 + 商业思考） |
+| [PORTFOLIO.md](PORTFOLIO.md) | 产品设计白皮书（可信模型 + 架构演进 + 商业思考） |
 | [proposal.md](proposal.md) | 原始产品计划书（2026-04，部分判断已被 PORTFOLIO 修正） |
 | [presentation.html](presentation.html) | 交互式产品演示页 |
 | [PROGRESS.md](PROGRESS.md) | 开发进度与设计决策记录 |
