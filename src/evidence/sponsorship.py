@@ -33,6 +33,11 @@ _NEGATION_MARKERS: tuple[str, ...] = (
     "绝不", "不接", "没收", "不恰", "拒绝", "自费", "不用",
 )
 
+# 口语自嘲/比喻前缀（仅用于转录文本：如"今天已经变成一期恰饭视频了，因为每个都好吃"）
+_RHETORICAL_MARKERS: tuple[str, ...] = (
+    "变成", "搞得像", "感觉像", "好像", "仿佛", "像是", "以为是", "别以为", "快成", "成了", "疑似",
+)
+
 
 @dataclass(frozen=True)
 class SponsorshipCheck:
@@ -43,9 +48,18 @@ class SponsorshipCheck:
     source: str = ""
 
 
-def _has_negation_prefix(text: str, start: int) -> bool:
-    window = text[max(0, start - 10) : start]
-    return any(neg in window for neg in _NEGATION_MARKERS)
+def _has_negation_prefix(
+    text: str,
+    start: int,
+    *,
+    include_rhetorical: bool = False,
+) -> bool:
+    window = text[max(0, start - 14) : start]
+    if any(neg in window for neg in _NEGATION_MARKERS):
+        return True
+    if include_rhetorical and any(rhet in window for rhet in _RHETORICAL_MARKERS):
+        return True
+    return False
 
 
 def _snippet(text: str, start: int, end: int, pad: int = 12, max_len: int = 40) -> str:
@@ -77,7 +91,9 @@ def detect_sponsorship(
             continue
         for pattern in _SPONSOR_PATTERNS:
             for match in pattern.finditer(text):
-                if _has_negation_prefix(text, match.start()):
+                if _has_negation_prefix(
+                    text, match.start(), include_rhetorical=(source_name == "transcript")
+                ):
                     continue
                 return SponsorshipCheck(
                     is_sponsored=True,

@@ -47,19 +47,27 @@ def setup_logging() -> None:
 
 
 @click.command()
-@click.option("--up-mid", required=True, type=int, multiple=True, help="UP主的B站MID（可多次传入以批量采集）")
+@click.option("--up-mid", required=False, type=int, multiple=True, help="UP主的B站MID（可多次传入以批量采集）")
+@click.option("--bvid", multiple=True, help="直接指定一个或多个 BV 号采集（可替代 --up-mid）")
 @click.option("--city", default="", help="目标城市（用于数据标注）")
 @click.option("--limit", default=20, type=int, help="最大处理视频数")
+@click.option("--max-pages", default=2, type=int, help="拉取 UP 主视频列表的最大翻页数")
+@click.option("--keyword", default="", help="按标题/简介关键词进一步筛选探店视频（如 北京）")
 @click.option("--skip-store", is_flag=True, help="跳过数据库存储（调试模式）")
+@click.option("--pg-only", is_flag=True, help="仅写入 PostgreSQL（跳过 Neo4j、Milvus 与 Embedding）")
 @click.option("--resume/--no-resume", default=True, help="是否启用断点续传跳过已完成视频（默认启用）")
 @click.option("--max-retries", default=3, type=int, help="单视频最大重试次数")
 @click.option("--whisper-fallback", is_flag=True, help="无字幕视频启用音频下载 + Whisper 转写兜底")
 @click.option("--status", is_flag=True, help="仅查询指定 UP主的历史任务处理状态统计")
 def main(
     up_mid: tuple[int, ...],
+    bvid: tuple[str, ...],
     city: str,
     limit: int,
+    max_pages: int,
+    keyword: str,
     skip_store: bool,
+    pg_only: bool,
     resume: bool,
     max_retries: int,
     whisper_fallback: bool,
@@ -69,22 +77,52 @@ def main(
     setup_logging()
 
     if status:
+        if not up_mid:
+            raise click.UsageError("查询任务状态（--status）需要至少传入一个 --up-mid")
         asyncio.run(_show_status(up_mid, limit))
         return
 
-    mids_str = ", ".join(str(m) for m in up_mid)
+    if not up_mid and not bvid:
+        raise click.UsageError("请至少传入 --up-mid 或 --bvid")
+
+    mids_str = ", ".join(str(m) for m in up_mid) if up_mid else "按指定 BV 号"
     logger.info("=" * 60)
     logger.info("B站探店视频 Pipeline")
     logger.info(f"  UP主MID: {mids_str}")
+    if bvid:
+        logger.info(f"  指定BV号: {', '.join(bvid)}")
     logger.info(f"  目标城市: {city or '自动识别（按餐厅推断）'}")
-    logger.info(f"  最大视频数: {limit}")
-    logger.info(f"  跳过存储: {skip_store}")
+    if keyword:
+        logger.info(f"  关键词过滤: {keyword}")
+    logger.info(f"  最大视频数: {limit} (翻页上限: {max_pages})")
+    logger.info(f"  存储模式: {'跳过存储' if skip_store else ('仅 PostgreSQL (--pg-only)' if pg_only else '三库全写')}")
     logger.info(f"  断点续传: {resume}")
     logger.info(f"  最大重试: {max_retries}")
     logger.info(f"  Whisper 兜底: {whisper_fallback}")
     logger.info("=" * 60)
 
-    asyncio.run(_run(up_mid, city, limit, skip_store, resume, max_retries, whisper_fallback))
+    extra_kwargs: dict[str, object] = {}
+    if pg_only:
+        extra_kwargs["pg_only"] = pg_only
+    if max_pages != 2:
+        extra_kwargs["max_pages"] = max_pages
+    if keyword:
+        extra_kwargs["keyword"] = keyword
+    if bvid:
+        extra_kwargs["bvids"] = list(bvid)
+
+    asyncio.run(
+        _run(
+            up_mid,
+            city,
+            limit,
+            skip_store,
+            resume,
+            max_retries,
+            whisper_fallback,
+            **extra_kwargs,
+        )
+    )
 
 
 async def _show_status(up_mids: tuple[int, ...], limit: int) -> None:
@@ -128,31 +166,54 @@ async def _run(
     resume: bool,
     max_retries: int,
     whisper_fallback: bool = False,
+    *,
+    pg_only: bool = False,
+    max_pages: int = 2,
+    keyword: str = "",
+    bvids: list[str] | None = None,
 ) -> None:
     """异步运行 Pipeline"""
     from src.models.entities import TaskStatus
     from src.pipeline.runner import PipelineRunner
 
-    runner = PipelineRunner()
+    runner = PipelineRunner(pg_only=pg_only)
 
     try:
         if not skip_store:
             await runner.init_stores()
 
         all_tasks = []
-        for idx, mid in enumerate(up_mids):
-            tasks = await runner.run(
-                up_mid=mid,
-                city=city,
-                limit=limit,
-                skip_store=skip_store,
-                resume=resume,
-                max_retries=max_retries,
-                enable_whisper_fallback=whisper_fallback,
+        if bvids:
+            all_tasks.extend(
+                await runner.run(
+                    up_mid=0,
+                    city=city,
+                    limit=limit,
+                    skip_store=skip_store,
+                    resume=resume,
+                    max_retries=max_retries,
+                    enable_whisper_fallback=whisper_fallback,
+                    max_pages=max_pages,
+                    keyword=keyword,
+                    bvids=bvids,
+                )
             )
-            all_tasks.extend(tasks)
-            if idx + 1 < len(up_mids):
-                await asyncio.sleep(2.0)
+        else:
+            for idx, mid in enumerate(up_mids):
+                tasks = await runner.run(
+                    up_mid=mid,
+                    city=city,
+                    limit=limit,
+                    skip_store=skip_store,
+                    resume=resume,
+                    max_retries=max_retries,
+                    enable_whisper_fallback=whisper_fallback,
+                    max_pages=max_pages,
+                    keyword=keyword,
+                )
+                all_tasks.extend(tasks)
+                if idx + 1 < len(up_mids):
+                    await asyncio.sleep(2.0)
 
         # 打印汇总
         click.echo("\n" + "=" * 70)

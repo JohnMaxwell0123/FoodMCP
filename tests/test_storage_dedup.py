@@ -167,3 +167,29 @@ class TestEntityAndDeduplication:
         assert [p[2] for p in params] == ["rv-1", "rv-2"]
         assert [p[3] for p in params] == ["踩雷", "踩雷"]
         assert [p[5] for p in params] == ["anon-1", ""]
+
+    @pytest.mark.asyncio
+    async def test_update_restaurant_geo_guards_against_downgrade(self):
+        """未核验的低置信度地理编码不得覆盖已核验记录"""
+        store = PostgresStore()
+        mock_cursor = AsyncMock()
+        mock_conn = MagicMock()
+        mock_cursor_ctx = MagicMock()
+        mock_cursor_ctx.__aenter__ = AsyncMock(return_value=mock_cursor)
+        mock_cursor_ctx.__aexit__ = AsyncMock(return_value=None)
+        mock_conn.cursor = MagicMock(return_value=mock_cursor_ctx)
+        store._conn = mock_conn
+
+        await store.update_restaurant_geo(
+            restaurant_id="rest-1",
+            address="新地址",
+            city="北京",
+            district="丰台区",
+            latitude=39.8,
+            longitude=116.3,
+            geo_verified=False,
+        )
+
+        executed_sql, params = mock_cursor.execute.call_args[0]
+        assert "NOT COALESCE(geo_verified, FALSE) OR %s" in executed_sql
+        assert params[-2:] == ("rest-1", False)

@@ -100,6 +100,17 @@ class TestSponsorshipDetection:
         assert not detect_sponsorship(description="纯自费探店非受邀体验").is_sponsored
         assert not detect_sponsorship(transcript_text="由于大家一直支持我们，今天多点两道菜").is_sponsored
 
+    def test_rhetorical_self_deprecating_joke_not_flagged_in_transcript(self):
+        assert not detect_sponsorship(
+            transcript_text="太香了，今天已经变成一期恰饭视频了，因为我觉得每道菜都好吃"
+        ).is_sponsored
+        assert not detect_sponsorship(
+            transcript_text="夸了这么多感觉像恰饭视频，其实全程自费"
+        ).is_sponsored
+        # 标题或简介出现仍正常识别；字幕中非比喻自嘲的明确商单声明仍识别
+        assert detect_sponsorship(title="本期是恰饭视频").is_sponsored
+        assert detect_sponsorship(transcript_text="先声明今天这期确实是恰饭视频").is_sponsored
+
 
 class TestConsensusWithSponsorship:
     """商单不计入共识与红黑榜，但透明披露"""
@@ -286,6 +297,10 @@ class TestIdempotencyAndCityInference:
         assert PipelineRunner._infer_restaurant_city("杭州西湖区", "北京探店", "北京") == "杭州"
         assert PipelineRunner._infer_restaurant_city("某商圈", "成都必吃榜探店", "北京") == "成都"
         assert PipelineRunner._infer_restaurant_city("某商圈", "探店vlog", "北京市") == "北京"
+        # 跨省地域（如"新疆"无具体城市时）不得误回退为 --city 北京；而菜系修饰词不拦截北京兜底
+        assert PipelineRunner._infer_restaurant_city("", "老饕探店 | 草原美食—新疆风味大盘鸡", "北京") == "新疆"
+        assert PipelineRunner._infer_restaurant_city("新疆伊犁", "美食探店", "北京") == "伊宁" or PipelineRunner._infer_restaurant_city("新疆草原", "美食探店", "北京") == "新疆"
+        assert PipelineRunner._infer_restaurant_city("", "正宗新疆大盘鸡探店", "北京") == "北京"
 
     @pytest.mark.asyncio
     async def test_pipeline_store_uses_inferred_city_deterministic_id_and_sponsorship(self):
@@ -431,6 +446,19 @@ class TestDishQuoteAttribution:
 
         garbled = check_dish_attribution("完全乱码菜名", "鱼片太腥千万别点", transcript, peers)
         assert garbled.verified and garbled.dish_attributed is None
+
+    def test_attribution_handles_asr_typo_and_shared_suffix(self):
+        # 1) 原话直接点名了当前菜品，即使字幕写成了同音错字也不误杀
+        asr_text = "点了一个炸肉壳，炸肉壳十块钱，酥脆香。"
+        res_asr = check_dish_attribution("炸肉盒", "炸肉盒十块钱，酥脆香", asr_text, ["炸肉盒", "油馍头"])
+        assert res_asr.verified and res_asr.dish_attributed is True
+
+        # 2) 同店菜品共享后缀（焦溜肥肠 vs 腊八蒜烧肥肠）时，另一道菜不得借共享后缀"肥肠"抢占归属
+        shared_text = "先尝焦溜肥肠，肥肠很焦酥，咸鲜香，特别下饭。"
+        res_shared = check_dish_attribution(
+            "焦溜肥肠", "肥肠很焦酥，咸鲜香", shared_text, ["焦溜肥肠", "腊八蒜烧肥肠"]
+        )
+        assert res_shared.verified and res_shared.dish_attributed is True
 
     def test_evaluator_reports_misattributed_swapped_quotes(self):
         transcript = "先吃九转大肠，外焦里嫩非常推荐。再吃糟熘三白，鱼片太腥千万别点。"

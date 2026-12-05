@@ -32,9 +32,24 @@ KNOWN_CITIES: tuple[str, ...] = (
     "青岛", "大连", "昆明", "贵阳", "南宁", "哈尔滨", "沈阳",
     "郑州", "济南", "福州", "合肥", "南昌", "太原", "石家庄",
     "长春", "兰州", "银川", "西宁", "海口", "乌鲁木齐",
+    "伊宁", "阿勒泰", "喀什", "吐鲁番", "洛阳", "烟台", "承德", "丹东", "延吉",
+    "西双版纳", "衡阳", "巴中", "拉萨", "绍兴", "嘉兴", "三亚", "大理", "丽江",
     "钦州", "柳州", "桂林", "北海", "佛山", "潮州", "汕头", "顺德",
     "宁波", "无锡", "温州", "泉州", "珠海", "东莞", "扬州", "淮安", "徐州",
     "澳门", "香港", "台北",
+)
+
+KNOWN_REGIONS: tuple[str, ...] = (
+    "新疆", "西藏", "内蒙古", "青海", "宁夏", "甘肃", "陕西", "山西",
+    "河北", "河南", "山东", "江苏", "浙江", "安徽", "福建", "江西",
+    "湖北", "湖南", "广东", "广西", "海南", "四川", "贵州", "云南",
+    "辽宁", "吉林", "黑龙江", "东北", "台湾", "潮汕",
+)
+
+_REGION_ALT = "|".join(KNOWN_REGIONS)
+_TITLE_REGION_RE = re.compile(
+    rf"(?:[—\-|｜]\s*({_REGION_ALT}))"
+    rf"|(?:(?:^|\s)({_REGION_ALT})(?=[.·\s—\-]|$))"
 )
 
 
@@ -45,6 +60,23 @@ def infer_city(text: str) -> str:
     for c in KNOWN_CITIES:
         if c in text:
             return c
+    return ""
+
+
+def infer_region(text: str, *, explicit_prefix_only: bool = False) -> str:
+    """从位置文本或视频标题中推断省/自治区级地域（用于跨省探店防误落入默认兜底城市）"""
+    if not text:
+        return ""
+    if explicit_prefix_only:
+        # 仅匹配标题前导或分隔符后的地域标识（如 "—新疆马俩哈大盘鸡"、"新疆.伊犁..."），
+        # 避免把北京视频标题里的菜系修饰词（如"新疆大盘鸡"）误当成所在地
+        m = _TITLE_REGION_RE.search(text)
+        if m:
+            return m.group(1) or m.group(2) or ""
+        return ""
+    for r in KNOWN_REGIONS:
+        if r in text:
+            return r
     return ""
 
 

@@ -33,13 +33,14 @@ from src.models.entities import (
 from src.storage.pg_store import PostgresStore
 from src.storage.neo4j_store import Neo4jStore
 from src.storage.vector_store import VectorStore
-from src.geocode.amap_client import AmapClient, infer_city, normalize_city
+from src.geocode.amap_client import AmapClient, infer_city, infer_region, normalize_city
 
 
 class PipelineRunner:
     """数据处理 Pipeline"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, pg_only: bool = False) -> None:
+        self.pg_only = pg_only
         self.bilibili = BilibiliClient()
         self.subtitle_extractor = SubtitleExtractor()
         self.video_filter = VideoFilter()
@@ -70,31 +71,69 @@ class PipelineRunner:
             return None
         return transcript
 
-    async def init_stores(self) -> None:
+    async def init_stores(self, *, pg_only: bool | None = None) -> None:
         """初始化所有存储后端"""
+        if pg_only is not None:
+            self.pg_only = pg_only
         await self.pg.connect()
         await self.pg.init_tables()
-        await self.neo4j.connect()
-        await self.neo4j.init_constraints()
-        self.vector.connect()
-        self.vector.init_collection()
-        logger.info("所有存储后端初始化完成")
+        if not self.pg_only:
+            await self.neo4j.connect()
+            await self.neo4j.init_constraints()
+            self.vector.connect()
+            self.vector.init_collection()
+            logger.info("所有存储后端初始化完成")
+        else:
+            logger.info("PostgreSQL 存储后端初始化完成（--pg-only 模式，已跳过 Neo4j 与 Milvus）")
 
     async def close_stores(self) -> None:
         """关闭所有存储后端"""
         await self.pg.close()
-        await self.neo4j.close()
-        self.vector.close()
+        if not self.pg_only:
+            await self.neo4j.close()
+            self.vector.close()
+
+    async def _fetch_videos_by_bvids(self, bvids: list[str]) -> list[VideoInfo]:
+        """按指定 BV 号批量拉取视频元数据"""
+        videos: list[VideoInfo] = []
+        for idx, bvid in enumerate(bvids):
+            clean_bvid = bvid.strip()
+            if not clean_bvid:
+                continue
+            try:
+                info = await self.bilibili.get_video_info(clean_bvid)
+                owner = info.get("owner") or {}
+                stat = info.get("stat") or {}
+                videos.append(
+                    VideoInfo(
+                        bvid=info.get("bvid") or clean_bvid,
+                        title=info.get("title", ""),
+                        description=info.get("desc", ""),
+                        duration=int(info.get("duration") or 0),
+                        publish_date=str(info.get("pubdate", "")),
+                        up_mid=str(owner.get("mid", "")),
+                        up_name=owner.get("name", ""),
+                        view_count=int(stat.get("view") or 0),
+                    )
+                )
+            except Exception as e:
+                logger.warning(f"拉取指定视频 {clean_bvid} 元数据失败，已跳过: {e}")
+            if idx + 1 < len(bvids):
+                await asyncio.sleep(self.bilibili.REQUEST_DELAY)
+        return videos
 
     async def run(
         self,
-        up_mid: int,
+        up_mid: int = 0,
         city: str = "",
         limit: int = 20,
         skip_store: bool = False,
         resume: bool = True,
         max_retries: int = 3,
         enable_whisper_fallback: bool = False,
+        max_pages: int = 2,
+        keyword: str = "",
+        bvids: list[str] | None = None,
     ) -> list[PipelineTask]:
         """
         运行完整 Pipeline
@@ -106,6 +145,10 @@ class PipelineRunner:
             skip_store: 是否跳过数据库存储（调试用）
             resume: 是否启用断点续传（跳过已成功落盘的视频）
             max_retries: 单视频最大重试次数（指数退避）
+            enable_whisper_fallback: 无字幕时是否启用音频下载 + Whisper 转写兜底
+            max_pages: 获取 UP 主视频列表的最大翻页数
+            keyword: 额外按标题/简介关键词过滤探店视频
+            bvids: 直接指定 BV 号列表采集（跳过 UP 主列表拉取与关键词筛选）
 
         Returns:
             处理任务列表
@@ -114,19 +157,31 @@ class PipelineRunner:
         city = normalize_city(city)
 
         logger.info(
-            f"=== Pipeline 启动: UP主={up_mid}, 城市={city}, 限制={limit}, 续传={resume} ==="
+            f"=== Pipeline 启动: UP主={up_mid}, 城市={city}, 限制={limit}, 续传={resume}, pg_only={self.pg_only} ==="
         )
 
-        # Step 1: 获取视频列表
-        logger.info("Step 1: 获取视频列表...")
-        all_videos = await self.bilibili.get_up_videos(mid=up_mid, max_pages=2)
-        logger.info(f"获取到 {len(all_videos)} 个视频")
+        if bvids:
+            logger.info(f"Step 1: 拉取指定的 {len(bvids)} 个 BV 视频元数据...")
+            food_videos = (await self._fetch_videos_by_bvids(bvids))[:limit]
+            logger.info(f"成功获取 {len(food_videos)} 个指定视频")
+        else:
+            # Step 1: 获取视频列表
+            logger.info("Step 1: 获取视频列表...")
+            all_videos = await self.bilibili.get_up_videos(mid=up_mid, max_pages=max_pages)
+            logger.info(f"获取到 {len(all_videos)} 个视频")
 
-        # Step 2: 筛选探店视频
-        logger.info("Step 2: 筛选探店视频...")
-        food_videos = self.video_filter.filter_videos(all_videos)
-        food_videos = food_videos[:limit]
-        logger.info(f"筛选出 {len(food_videos)} 个探店视频")
+            # Step 2: 筛选探店视频
+            logger.info("Step 2: 筛选探店视频...")
+            food_videos = self.video_filter.filter_videos(all_videos)
+            kw = keyword.strip().lower()
+            if kw:
+                food_videos = [
+                    v for v in food_videos
+                    if kw in f"{v.title} {v.description}".lower()
+                ]
+                logger.info(f"按关键词 '{keyword.strip()}' 二次筛选后剩余 {len(food_videos)} 个视频")
+            food_videos = food_videos[:limit]
+            logger.info(f"筛选出 {len(food_videos)} 个探店视频")
 
         if not food_videos:
             logger.warning("未找到探店视频，Pipeline 结束")
@@ -136,7 +191,9 @@ class PipelineRunner:
         completed_bvids: set[str] = set()
         if resume and not skip_store:
             try:
-                completed_bvids = await self.pg.get_completed_bvids(up_mid=up_mid)
+                completed_bvids = await self.pg.get_completed_bvids(
+                    up_mid=up_mid if up_mid > 0 else None
+                )
                 if completed_bvids:
                     logger.info(f"[RESUME] 发现 {len(completed_bvids)} 个历史已完成视频，将自动跳过")
             except Exception as e:
@@ -328,7 +385,8 @@ class PipelineRunner:
         if existing:
             up.id = existing["id"]
         await self.pg.upsert_up_master(up)
-        await self.neo4j.merge_up_master(up)
+        if not self.pg_only:
+            await self.neo4j.merge_up_master(up)
 
         for ext_rest in extraction.restaurants:
             # 按餐厅地址/标题优先推断城市，避免全局 --city 标错跨城探店
@@ -345,9 +403,12 @@ class PipelineRunner:
             existing_rest = await self.pg.find_restaurant_by_name(ext_rest.name, rest_city)
             if existing_rest:
                 restaurant.id = existing_rest["id"]
+                if existing_rest.get("name"):
+                    restaurant.name = existing_rest["name"]
+                restaurant.geo_verified = bool(existing_rest.get("geo_verified"))
             await self.pg.upsert_restaurant(restaurant)
 
-            # 通过高德 API 补全精确地址
+            # 通过高德 API 补全精确地址（已有高置信度地理核验的餐厅不被低置信度结果降级覆盖）
             geo = await self.amap.resolve_address(
                 name=ext_rest.name,
                 location_hint=ext_rest.location,
@@ -355,22 +416,24 @@ class PipelineRunner:
             )
             if geo:
                 geo_city = normalize_city(geo.city)
-                await self.pg.update_restaurant_geo(
-                    restaurant_id=restaurant.id,
-                    address=geo.address,
-                    city=geo_city,
-                    district=geo.district,
-                    latitude=geo.latitude,
-                    longitude=geo.longitude,
-                    geo_verified=geo.is_verified,
-                )
-                restaurant.address = geo.address
-                restaurant.city = geo_city
-                restaurant.latitude = geo.latitude
-                restaurant.longitude = geo.longitude
-                restaurant.geo_verified = geo.is_verified
+                if not existing_rest or not existing_rest.get("geo_verified") or geo.is_verified:
+                    await self.pg.update_restaurant_geo(
+                        restaurant_id=restaurant.id,
+                        address=geo.address,
+                        city=geo_city,
+                        district=geo.district,
+                        latitude=geo.latitude,
+                        longitude=geo.longitude,
+                        geo_verified=geo.is_verified,
+                    )
+                    restaurant.address = geo.address
+                    restaurant.city = geo_city
+                    restaurant.latitude = geo.latitude
+                    restaurant.longitude = geo.longitude
+                    restaurant.geo_verified = geo.is_verified
 
-            await self.neo4j.merge_restaurant(restaurant)
+            if not self.pg_only:
+                await self.neo4j.merge_restaurant(restaurant)
 
             dish_names = [d.name for d in ext_rest.dishes]
             for ext_dish in ext_rest.dishes:
@@ -430,26 +493,27 @@ class PipelineRunner:
                 await self.pg.insert_review(review)
                 # 多UP主评价按真实均值聚合，再同步到图谱节点
                 dish.avg_sentiment = await self.pg.refresh_dish_sentiment(dish.id)
-                await self.neo4j.merge_dish(dish, restaurant.id)
-                await self.neo4j.create_review_relations(review, video.bvid)
+                if not self.pg_only:
+                    await self.neo4j.merge_dish(dish, restaurant.id)
+                    await self.neo4j.create_review_relations(review, video.bvid)
 
-                # 存储向量（主键与 review.id 绑定，保证重跑幂等）
-                try:
-                    embedding_text = f"{ext_dish.name}: {ext_dish.original_quote}"
-                    embedding = await self.llm.get_embedding(embedding_text)
-                    self.vector.insert([{
-                        "id": review.id,
-                        "review_id": review.id,
-                        "dish_name": ext_dish.name,
-                        "restaurant_name": ext_rest.name,
-                        # 与 PG 用同一个城市（未传 --city 时取地理编码结果），否则语义检索永远搜不到
-                        "city": restaurant.city if restaurant.city != "未知" else "",
-                        "sentiment": ext_dish.verdict,
-                        "text": embedding_text[:2000],
-                        "embedding": embedding,
-                    }])
-                except Exception as e:
-                    logger.warning(f"向量存储失败: {e}")
+                    # 存储向量（主键与 review.id 绑定，保证重跑幂等）
+                    try:
+                        embedding_text = f"{ext_dish.name}: {ext_dish.original_quote}"
+                        embedding = await self.llm.get_embedding(embedding_text)
+                        self.vector.insert([{
+                            "id": review.id,
+                            "review_id": review.id,
+                            "dish_name": ext_dish.name,
+                            "restaurant_name": ext_rest.name,
+                            # 与 PG 用同一个城市（未传 --city 时取地理编码结果），否则语义检索永远搜不到
+                            "city": restaurant.city if restaurant.city != "未知" else "",
+                            "sentiment": ext_dish.verdict,
+                            "text": embedding_text[:2000],
+                            "embedding": embedding,
+                        }])
+                    except Exception as e:
+                        logger.warning(f"向量存储失败: {e}")
 
         return verified_count
 
@@ -464,10 +528,12 @@ class PipelineRunner:
         video_title: str,
         fallback_city: str,
     ) -> str:
-        """按餐厅定位 → 视频标题 → 运行参数兜底的优先级推断城市"""
+        """按餐厅定位 → 视频标题 → 跨省地域防兜底 → 运行参数兜底的优先级推断城市"""
         return (
             infer_city(ext_location)
             or infer_city(video_title)
+            or infer_region(ext_location)
+            or infer_region(video_title, explicit_prefix_only=True)
             or normalize_city(fallback_city)
             or ""
         )

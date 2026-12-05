@@ -90,7 +90,12 @@ def _dish_anchor_terms(dish_name: str) -> list[str]:
     return terms
 
 
-def _locate_dish_positions(dish_name: str, clean_text: str) -> list[int]:
+def _locate_dish_positions(
+    dish_name: str,
+    clean_text: str,
+    *,
+    exclude_fallback_terms: set[str] | None = None,
+) -> list[int]:
     """在去标点字幕文本中定位某道菜名出现的所有起点位置"""
     if not clean_text:
         return []
@@ -112,6 +117,8 @@ def _locate_dish_positions(dish_name: str, clean_text: str) -> list[int]:
             return sorted(set(positions))
 
     for term in terms[2:]:
+        if exclude_fallback_terms and term in exclude_fallback_terms:
+            continue
         start = 0
         while True:
             idx = clean_text.find(term, start)
@@ -139,11 +146,28 @@ def _assess_dish_attribution(
     if quote_pos < 0 or not clean_text or not dish_name:
         return None
 
+    clean_quote = normalize(quote)
+    self_primary = _dish_anchor_terms(dish_name)[:2]
+    peer_norms = {
+        normalize(peer)
+        for peer in (peer_dish_names or [])
+        if normalize(peer) and normalize(peer) != normalize(dish_name)
+    }
+    # 原话本身直接点名了当前菜品（且未同时点名包含该主名的同店其他菜品），即使字幕菜名有 ASR 错字也归属为真
+    for t in self_primary:
+        if t in clean_quote:
+            shadowed_by_peer = any(
+                t != pn and t in pn and pn in clean_quote for pn in peer_norms
+            )
+            if not shadowed_by_peer:
+                return True
+
     self_positions = _locate_dish_positions(dish_name, clean_text)
     if not self_positions:
         return None
 
     self_norm = normalize(dish_name)
+    self_short_terms = {t for t in _dish_anchor_terms(dish_name) if len(t) <= 3}
     peer_positions: list[int] = []
     seen_peers: set[str] = set()
     for peer in peer_dish_names or []:
@@ -151,7 +175,9 @@ def _assess_dish_attribution(
         if not peer_norm or peer_norm == self_norm or peer_norm in seen_peers:
             continue
         seen_peers.add(peer_norm)
-        peer_positions.extend(_locate_dish_positions(peer, clean_text))
+        peer_positions.extend(
+            _locate_dish_positions(peer, clean_text, exclude_fallback_terms=self_short_terms)
+        )
 
     quote_end = quote_pos + len(normalize(quote))
 

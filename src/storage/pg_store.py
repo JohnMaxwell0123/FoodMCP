@@ -266,16 +266,20 @@ class PostgresStore:
         longitude: float = 0,
         geo_verified: bool = False,
     ) -> None:
-        """更新餐厅的地理信息"""
+        """更新餐厅的地理信息（不允许未核验的低置信度结果覆盖已核验记录）"""
         sql = """
             UPDATE restaurants
             SET address = %s, city = %s, district = %s,
                 latitude = %s, longitude = %s, geo_verified = %s, updated_at = NOW()
-            WHERE id = %s
+            WHERE id = %s AND (NOT COALESCE(geo_verified, FALSE) OR %s)
         """
         async with self._conn.cursor() as cur:
             await cur.execute(
-                sql, (address, city, district, latitude, longitude, geo_verified, restaurant_id),
+                sql,
+                (
+                    address, city, district, latitude, longitude,
+                    geo_verified, restaurant_id, geo_verified,
+                ),
             )
 
     async def find_restaurant_by_name(self, name: str, city: str = "") -> dict | None:

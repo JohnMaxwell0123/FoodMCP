@@ -332,3 +332,189 @@ class TestEvidenceAndFailureHandling:
         assert runner.pg.update_restaurant_geo.call_args.kwargs["city"] == "北京"
         vector_rows = [c.args[0][0] for c in runner.vector.insert.call_args_list]
         assert {row["city"] for row in vector_rows} == {"北京"}
+
+
+class TestPgOnlyAndTargeting:
+    """--pg-only 轻量模式与关键词/指定BV号筛选"""
+
+    @pytest.mark.asyncio
+    async def test_pg_only_skips_neo4j_vector_and_embedding(self) -> None:
+        from src.geocode.amap_client import GeoResult
+        from src.models.entities import SubtitleSegment
+
+        runner = PipelineRunner(pg_only=True)
+
+        runner.pg = MagicMock()
+        runner.pg.connect = AsyncMock()
+        runner.pg.init_tables = AsyncMock()
+        runner.pg.close = AsyncMock()
+        runner.pg.find_up_master_by_uid = AsyncMock(return_value=None)
+        runner.pg.upsert_up_master = AsyncMock()
+        runner.pg.find_restaurant_by_name = AsyncMock(return_value=None)
+        runner.pg.upsert_restaurant = AsyncMock()
+        runner.pg.update_restaurant_geo = AsyncMock()
+        runner.pg.upsert_dish = AsyncMock(return_value="dish-pg-1")
+        runner.pg.insert_review = AsyncMock()
+        runner.pg.refresh_dish_sentiment = AsyncMock(return_value=0.8)
+
+        runner.neo4j = MagicMock()
+        runner.neo4j.connect = AsyncMock()
+        runner.neo4j.init_constraints = AsyncMock()
+        runner.neo4j.close = AsyncMock()
+        runner.neo4j.merge_up_master = AsyncMock()
+        runner.neo4j.merge_restaurant = AsyncMock()
+        runner.neo4j.merge_dish = AsyncMock()
+        runner.neo4j.create_review_relations = AsyncMock()
+
+        runner.vector = MagicMock()
+        runner.amap.resolve_address = AsyncMock(return_value=GeoResult(
+            name="星辰小馆", address="虚拟大街88号", city="北京市", district="朝阳区",
+            latitude=39.9, longitude=116.4, source="poi", confidence=0.88, is_verified=True,
+        ))
+        runner.llm.get_embedding = AsyncMock(return_value=[0.1])
+
+        await runner.init_stores()
+        assert runner.pg.connect.called and runner.pg.init_tables.called
+        assert not runner.neo4j.connect.called
+        assert not runner.vector.connect.called
+
+        transcript = TranscriptResult(
+            video_bvid="BV_PG_ONLY",
+            source="ai",
+            segments=[SubtitleSegment(start=12.0, end=18.0, text="星辰烤鸡外皮酥脆")],
+        )
+        extraction = ExtractionResult(restaurants=[
+            ExtractedRestaurant(name="星辰小馆", location="北京朝阳", dishes=[
+                ExtractedDish(name="星辰烤鸡", verdict="推荐", original_quote="外皮酥脆"),
+            ]),
+        ])
+        video = VideoInfo(
+            bvid="BV_PG_ONLY", title="北京虚拟探店", up_mid="901", up_name="虚构食客",
+            publish_date="1700000000",
+        )
+        verified = await runner._store_extraction(video=video, extraction=extraction, city="", transcript=transcript)
+        await runner.close_stores()
+
+        assert verified == 1
+        assert runner.pg.insert_review.called
+        assert runner.pg.refresh_dish_sentiment.called
+        assert runner.pg.close.called
+        assert not runner.neo4j.merge_up_master.called
+        assert not runner.neo4j.merge_restaurant.called
+        assert not runner.neo4j.merge_dish.called
+        assert not runner.neo4j.create_review_relations.called
+        assert not runner.llm.get_embedding.called
+        assert not runner.vector.insert.called
+        assert not runner.neo4j.close.called
+        assert not runner.vector.close.called
+
+    @pytest.mark.asyncio
+    async def test_keyword_filter_and_direct_bvid_mode(self) -> None:
+        runner = PipelineRunner(pg_only=True)
+
+        v1 = VideoInfo(bvid="BV_SH", title="上海探店", up_mid="10", up_name="虚构甲")
+        v2 = VideoInfo(bvid="BV_BJ", title="北京胡同探店", up_mid="10", up_name="虚构甲")
+        runner.bilibili.get_up_videos = AsyncMock(return_value=[v1, v2])
+        runner.video_filter.filter_videos = MagicMock(return_value=[v1, v2])
+        runner.pg.get_completed_bvids = AsyncMock(return_value=set())
+        runner.pg.upsert_pipeline_task = AsyncMock()
+        runner.subtitle_extractor.extract = AsyncMock(
+            side_effect=lambda bvid: TranscriptResult(video_bvid=bvid, source="ai", full_text="虚构菜不错")
+        )
+        runner.llm.extract_from_transcript = AsyncMock(return_value=ExtractionResult(restaurants=[]))
+
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            tasks = await runner.run(up_mid=10, limit=1, max_pages=3, keyword="北京", resume=True)
+
+        assert len(tasks) == 1
+        assert tasks[0].bvid == "BV_BJ"
+        runner.bilibili.get_up_videos.assert_called_once_with(mid=10, max_pages=3)
+
+        runner.bilibili.get_video_info = AsyncMock(return_value={
+            "bvid": "BV_DIRECT_1",
+            "title": "北京直采探店",
+            "desc": "虚拟介绍",
+            "duration": 240,
+            "pubdate": 1700000000,
+            "owner": {"mid": 777, "name": "虚构乙"},
+            "stat": {"view": 1000},
+        })
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            direct_tasks = await runner.run(bvids=["BV_DIRECT_1"], resume=True)
+
+        assert len(direct_tasks) == 1
+        assert direct_tasks[0].bvid == "BV_DIRECT_1"
+        assert direct_tasks[0].up_mid == 777
+        assert direct_tasks[0].status == TaskStatus.STORED
+        runner.pg.get_completed_bvids.assert_called_with(up_mid=None)
+
+    def test_cli_pg_only_and_bvid_flags(self) -> None:
+        from click.testing import CliRunner
+        from scripts.run_pipeline import main as pipeline_main
+
+        captured = {}
+
+        async def fake_run(
+            up_mids, city, limit, skip_store, resume, max_retries, whisper_fallback=False, **kwargs
+        ):
+            captured["up_mids"] = up_mids
+            captured["kwargs"] = kwargs
+
+        with patch("scripts.run_pipeline._run", side_effect=fake_run):
+            res = CliRunner().invoke(
+                pipeline_main,
+                ["--bvid", "BV_TEST_1", "--pg-only", "--keyword", "北京", "--max-pages", "3"],
+            )
+        assert res.exit_code == 0
+        assert captured["up_mids"] == ()
+        assert captured["kwargs"] == {
+            "pg_only": True,
+            "max_pages": 3,
+            "keyword": "北京",
+            "bvids": ["BV_TEST_1"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_fuzzy_restaurant_match_preserves_existing_name_and_verified_geo(self) -> None:
+        from src.geocode.amap_client import GeoResult
+        from src.models.entities import SubtitleSegment
+
+        runner = PipelineRunner(pg_only=True)
+        runner.pg = MagicMock()
+        runner.pg.find_up_master_by_uid = AsyncMock(return_value={"id": "up-1"})
+        runner.pg.upsert_up_master = AsyncMock()
+        runner.pg.find_restaurant_by_name = AsyncMock(return_value={
+            "id": "rest-main",
+            "name": "星辰老馆",
+            "geo_verified": True,
+        })
+        runner.pg.upsert_restaurant = AsyncMock()
+        runner.pg.update_restaurant_geo = AsyncMock()
+        runner.pg.upsert_dish = AsyncMock(return_value="dish-1")
+        runner.pg.insert_review = AsyncMock()
+        runner.pg.refresh_dish_sentiment = AsyncMock(return_value=0.8)
+
+        runner.amap.resolve_address = AsyncMock(return_value=GeoResult(
+            name="错配餐厅", address="六里桥", city="北京市", district="丰台区",
+            latitude=39.8, longitude=116.3, source="poi", confidence=0.51, is_verified=False,
+        ))
+
+        extraction = ExtractionResult(restaurants=[
+            ExtractedRestaurant(name="星辰老馆（南门分店）", location="北京丰台", dishes=[
+                ExtractedDish(name="招牌炖肉", verdict="推荐", original_quote="非常入味"),
+            ]),
+        ])
+        video = VideoInfo(bvid="BV_BRANCH", title="北京探店", up_mid="902", up_name="虚构丙")
+        transcript = TranscriptResult(
+            video_bvid="BV_BRANCH",
+            source="ai",
+            segments=[SubtitleSegment(start=5.0, end=9.0, text="招牌炖肉非常入味")],
+        )
+
+        await runner._store_extraction(video=video, extraction=extraction, city="北京", transcript=transcript)
+
+        saved_rest = runner.pg.upsert_restaurant.call_args.args[0]
+        assert saved_rest.id == "rest-main"
+        assert saved_rest.name == "星辰老馆"
+        assert saved_rest.geo_verified is True
+        assert not runner.pg.update_restaurant_geo.called

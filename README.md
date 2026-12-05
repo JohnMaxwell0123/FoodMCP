@@ -166,7 +166,7 @@ B 站接口对非浏览器请求会返回 412。`bilibili-api-python` 在安装 
 | **端到端处理** | 2 个视频 |
 | **入库餐厅** | 2 家（8.4 优雅河鲜、山居满陇） |
 | **提取精细化菜品** | 11 道（含五维度细节与 UP 主原话） |
-| **自动化测试** | 108 / 108 全部通过（含内存三库全链路 E2E；另有 1 个需 Docker 环境的真实三库集成探针） |
+| **自动化测试** | 115 / 115 全部通过（含内存三库全链路 E2E；另有 1 个需 Docker 环境的真实三库集成探针已验证通过） |
 | **真实字幕离线评测** | 7 支真实 AI 字幕（`deepseek-chat`）：餐厅 F1 100.0%、菜品 F1 97.14%、情感 Macro-F1 90.77%、踩雷误报推荐率 0.00%、原话保真与菜品归属率 100.00% |
 
 ### 5.1 真实运行产物（节选）
@@ -263,6 +263,12 @@ AMAP_API_KEY=your_amap_key
 # 采集指定 UP 主（如特厨隋卞 MID: 1462401621）的探店视频并写入三库（支持多个 --up-mid 批量采集）
 python -m scripts.run_pipeline --up-mid 1462401621 --limit 5
 python -m scripts.run_pipeline --up-mid 1462401621 --up-mid 123456 --limit 10
+
+# 轻量仅写 PostgreSQL（跳过 Neo4j / Milvus / Embedding，适合结构化联调与报告验证）
+python -m scripts.run_pipeline --up-mid 1462401621 --pg-only --keyword 北京 --max-pages 3 --limit 10
+
+# 直接按指定 BV 号采集入库
+python -m scripts.run_pipeline --bvid BV1xxxxxxxxx --bvid BV1yyyyyyyyy --pg-only
 ```
 
 > 流水线优先根据餐厅位置与视频标题自动推断城市，`--city` 仅作兜底参数。
