@@ -133,6 +133,9 @@ class InMemoryPostgresStore:
         self.dishes[dish.id] = dish.model_dump()
         return dish.id
 
+    async def find_dishes_by_restaurant(self, restaurant_id: str) -> list[dict]:
+        return [dict(d) for d in self.dishes.values() if d["restaurant_id"] == restaurant_id]
+
     async def insert_review(self, review: Review) -> str:
         self.reviews[review.id] = {
             "id": review.id,

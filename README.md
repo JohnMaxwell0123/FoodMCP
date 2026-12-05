@@ -9,9 +9,9 @@
 [![MCP Protocol](https://img.shields.io/badge/MCP-Protocol-blue?style=flat&logo=anthropic&logoColor=white)](https://modelcontextprotocol.io/)
 [![DeepSeek](https://img.shields.io/badge/LLM-DeepSeek--V3-blueviolet?style=flat)](https://www.deepseek.com/)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat&logo=docker&logoColor=white)](https://www.docker.com/)
-[![PostgreSQL](https://img.shields.io/badge/Storage-PostgreSQL_15-4169E1?style=flat&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![PostgreSQL + pgvector](https://img.shields.io/badge/Storage-PostgreSQL_15_%2B_pgvector-4169E1?style=flat&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Neo4j](https://img.shields.io/badge/Graph-Neo4j_5-008CC1?style=flat&logo=neo4j&logoColor=white)](https://neo4j.com/)
-[![Milvus](https://img.shields.io/badge/Vector-Milvus_2.4-00A4E4?style=flat)](https://milvus.io/)
+[![Milvus](https://img.shields.io/badge/Vector-Milvus_2.4_(Optional)-00A4E4?style=flat)](https://milvus.io/)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat)](LICENSE)
 
 [中文文档](#-一产品概述) · [系统架构](#-三系统架构设计) · [关键设计](#-四关键设计与工程实现) · [极速上手](#-六快速开始) · [Claude/Cursor配置](#-七-claude-desktop--cursor-接入指南) · [产品白皮书 (PORTFOLIO)](PORTFOLIO.md)
@@ -92,10 +92,10 @@ flowchart TD
         K --> L[地址 & 经纬度 & 核验标记]
     end
 
-    subgraph HybridStorage [" 5. 异构存储层 "]
-        L --> M[(PostgreSQL 15)]
-        L --> N[(Neo4j 5)]
-        L --> O[(Milvus 2.4)]
+    subgraph HybridStorage [" 5. 存储层（默认 pgvector 单容器，支持切三库） "]
+        L --> M[(PostgreSQL 15 + pgvector)]
+        L -.->|可选| N[(Neo4j 5)]
+        L -.->|可选| O[(Milvus 2.4)]
     end
 
     subgraph MCPLayer [" 6. MCP 服务层：返回值都带出处 "]
@@ -137,13 +137,13 @@ flowchart TD
 * **失败处理**：LLM 调用失败时任务标记为 FAILED，下次运行自动重试，不会被当作"抽到 0 家餐厅"落盘。
 * **双 API 架构**：抽取用 DeepSeek（`deepseek-chat`），向量化用 OpenAI（`text-embedding-3-small`），两者可独立替换。
 
-### 4. 🗄️ 异构三库幂等存储与来源可信校准
-* **PostgreSQL**：餐厅、菜品、UP 主、评价、任务状态机与餐后反馈。评价以 `(UP主, 菜品, 视频)` 生成确定性 UUIDv5 主键（`make_review_id`）并执行 `ON CONFLICT DO UPDATE` 幂等写入。
-* **Milvus**：UP 主原话的 1536 维向量（HNSW + COSINE），以 `review_id` 为主键通过 `upsert` 幂等更新。索引的是原话，而不是 LLM 写的摘要，所以检索命中的永远是可以核对的话。
-* **Neo4j**：UP 主—餐厅—菜品的评价关系。支持在"UP 主 × 菜品"二部图上剔除商单后计算两两一致率（`get_up_pairwise_agreement`），与留一法同行一致率（`leave_one_out_agreement`）及餐后反馈一致率共同合成第②层可信度分（`compute_up_credibility`，食客 0.7 + 同行 0.3，商单率独立披露）。
+### 4. 🗄️ `pgvector` 单容器优先 + 可切换异构三库幂等存储
+* **PostgreSQL + pgvector（默认单容器）**：餐厅、菜品、UP 主、评价、任务状态机、餐后反馈与 1536 维评价向量统一落在单容器 PostgreSQL 15 (`pgvector/pgvector:pg15`) 内（`review_embeddings` 表 + `HNSW vector_cosine_ops` 索引），单容器 ≤512 MB 内存即可跑满全部 6 个 MCP 工具；评价以 `(UP主, 菜品, 视频)` 生成确定性 UUIDv5 主键（`make_review_id`）并执行 `ON CONFLICT DO UPDATE` 幂等写入，入库时同步做同店菜品变体归一化（`src/evidence/normalize.py`）。
+* **Milvus（可选切换 `VECTOR_BACKEND=milvus`）**：保留 HNSW + COSINE 向量检索后端，索引同样指向可核对的 UP 主原话，可通过 `scripts/sync_vectors.py` 增量同步。
+* **Neo4j（可选）**：UP 主—餐厅—菜品的评价关系。支持在"UP 主 × 菜品"二部图上剔除商单后计算两两一致率（`get_up_pairwise_agreement`），与留一法同行一致率（`leave_one_out_agreement`）及餐后反馈一致率共同合成第②层可信度分（`compute_up_credibility`，食客 0.7 + 同行 0.3，商单率独立披露）。
 
-### 5. 🗺️ 高德 POI 地理增强与按餐厅消歧
-* **做法**：按"餐厅位置 → 视频标题 → 运行参数兜底"推断餐厅所属城市，不再被全局 `--city` 参数覆盖跨城探店餐厅；`find_restaurant_by_name` 严格执行同城消歧与同城分店防冲突过滤（如故宫店与王府井店不再误合并）。召回高德候选后用名称相似度、城市一致性与餐饮分类打分，低于阈值的候选拒绝采纳并降级为城市中心坐标；行程工具只把已核验的坐标标为可靠。
+### 5. 🗺️ 高德 POI 地理增强与实体消歧
+* **做法**：按"餐厅位置 → 视频标题 → 跨省地域 → 运行参数兜底"推断餐厅所属城市，不再被全局 `--city` 参数覆盖跨城探店餐厅；`find_restaurant_by_name` 严格执行同城消歧、同城分店防冲突与前缀别名双向匹配（如 `满恒记` ↔ `牛街清真满恒记`）。高德召回候选先剥离分店后缀并核验品类尾缀品牌词干，结合陌生前缀同后缀惩罚、餐饮细分类别与排位决胜分筛出可靠老字号门店，低于阈值的候选拒绝采纳并降级为城市中心坐标；行程工具只把已核验的坐标标为可靠。
 
 ### 6. 🔌 MCP 协议落地
 * 基于 Anthropic 官方 `mcp-python` SDK，通过 `stdio` 暴露 6 个工具（5 个查询 + 1 个餐后反馈回写），可接入 Claude Desktop、Cursor 等支持 MCP 的客户端。
@@ -166,7 +166,7 @@ B 站接口对非浏览器请求会返回 412。`bilibili-api-python` 在安装 
 | **端到端处理** | 2 个视频 |
 | **入库餐厅** | 2 家（8.4 优雅河鲜、山居满陇） |
 | **提取精细化菜品** | 11 道（含五维度细节与 UP 主原话） |
-| **自动化测试** | 118 / 118 全部通过（含内存三库全链路 E2E；另有 1 个需 Docker 环境的真实三库集成探针已验证通过） |
+| **自动化测试** | 134 / 134 全部通过（含内存三库全链路 E2E、实体归一化与 `pgvector` 单容器测试；另有 1 个需 Docker 环境的真实三库集成探针已验证通过） |
 | **真实字幕离线评测** | 7 支真实 AI 字幕（`deepseek-chat`）：餐厅 F1 100.0%、菜品 F1 97.14%、情感 Macro-F1 90.77%、踩雷误报推荐率 0.00%、原话保真与菜品归属率 100.00% |
 
 ### 5.1 真实运行产物（节选）
@@ -223,14 +223,14 @@ pip install -e ".[dev]"
 所有数据库容器默认配置 `restart: "no"` 与内存上限（不会随 Docker Desktop 自动启动占用内存），用完即可停止释放内存且保留数据卷：
 
 ```bash
-docker compose up -d          # 启动全部三库（首次需拉取 Neo4j / Milvus 镜像）
-docker compose up -d postgres # 仅做结构化查询、回填或可信度报告时，可只启 PostgreSQL
+docker compose up -d postgres # 推荐日常模式：单容器 PG 15 + pgvector 即支撑全部 6 个 MCP 工具
+docker compose up -d          # 可选：启动完整三库（PG + Neo4j + Milvus）
 docker compose stop           # 用完立即停止容器释放内存（保留数据卷）
 ```
 启动成功后将包含：
-- **PostgreSQL 15**：端口 `5433`（内存上限 `512m`）
-- **Neo4j 5**：端口 `7474` (Web 管理台) / `7687` (Bolt，内存上限 `1g`)
-- **Milvus 2.4**：端口 `19530`（含 etcd / `milvusdb/minio`，均已设内存上限）
+- **PostgreSQL 15 + pgvector**：端口 `5433`（内存上限 `512m`，默认兼任向量检索后端）
+- **Neo4j 5**（可选）：端口 `7474` (Web 管理台) / `7687` (Bolt，内存上限 `1g`)
+- **Milvus 2.4**（可选，需设 `VECTOR_BACKEND=milvus`）：端口 `19530`（含 etcd / `milvusdb/minio`，均已设内存上限）
 
 ### 6.4 步骤 3: 环境变量配置
 
@@ -293,6 +293,18 @@ python -m scripts.trust_report --update-db  # 同时将合成的 credibility_sco
 ```
 输出四组指标：**可核对率**（原话能在字幕中找到的评价占比，领先指标，附商单条数）、**北极星**（照推荐去吃没有踩雷的比例，需要餐后反馈）、每位 UP 主说法与食客反馈的一致率（`src/evidence/feedback.py`），以及剔除商单后的留一法同行一致率与第②层综合可信度（`src/evidence/credibility.py`）。
 
+### 6.8 增量向量同步与存量实体清洗（可选）
+
+```bash
+# 将 PG 中的评价增量同步至 pgvector / Milvus 并实测语义检索
+python -m scripts.sync_vectors --dry-run
+python -m scripts.sync_vectors --test-query "外酥里甜的糖饼" --city 北京
+
+# 预览或执行同店菜品变体合并、前缀别名归并与高德老字号重核验（默认仅预览）
+python -m scripts.cleanup_entities --dry-run
+python -m scripts.cleanup_entities --apply
+```
+
 ---
 
 ## 🤖 七、Claude Desktop / Cursor 接入指南
@@ -337,16 +349,18 @@ foodrecomandation/
 │   ├── collector/           # B站采集 (视频列表 + 探店筛选 + 字幕下载 + 纯音频流下载)
 │   ├── transcriber/         # Whisper 语音转录 (通过 --whisper-fallback 接入无字幕兜底)
 │   ├── extractor/           # LLM 结构化信息抽取 (Prompt + 校验器)
-│   ├── evidence/            # 证据层 (原话核验与归属、按 UP 主计票、商单识别、菜系归一化、留一法与可信度合成、餐后反馈)
+│   ├── evidence/            # 证据层 (原话核验与归属、按 UP 主计票、商单识别、菜系归一化、实体归一化、留一法与可信度合成、餐后反馈)
 │   ├── eval/                # LLM 抽取评测 (实体 F1 / 情感混淆矩阵 / 原话保真度)
 │   ├── geocode/             # 高德地图 POI 检索与地理编码
-│   ├── storage/             # 异构存储层 (PostgreSQL + Neo4j + Milvus)
+│   ├── storage/             # 存储层 (PostgreSQL + pgvector 单容器默认 / Neo4j / Milvus)
 │   ├── pipeline/            # 端到端自动化 Pipeline 编排
 │   └── mcp_server/          # Model Context Protocol 服务端
 ├── scripts/
 │   ├── run_pipeline.py      # CLI 执行入口
 │   ├── run_eval.py          # 基于 data/eval 黄金集的抽取评测 CLI (支持 --mock 离线模式)
 │   ├── backfill_evidence.py # 为已有评价回填原话核验结果与视频时间点
+│   ├── cleanup_entities.py  # 存量实体清洗：菜品变体合并、餐厅别名归并与高德重核验
+│   ├── sync_vectors.py      # 将 PG 评价增量同步至 pgvector / Milvus 并实测检索
 │   ├── trust_report.py      # 可信度报告：可核对率、北极星、UP 主一致率
 │   └── demo_bilibili.py     # 连通性测试脚本
 ├── tests/                   # 核心模块自动化单元测试

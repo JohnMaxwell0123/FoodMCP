@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import re
 from typing import Any
@@ -16,6 +17,14 @@ from loguru import logger
 from rapidfuzz import fuzz
 
 from config.settings import settings
+from src.evidence.normalize import (
+    KNOWN_CITIES,
+    KNOWN_RESTAURANT_PREFIXES,
+    branches_conflict,
+    extract_branch_name,
+    normalize_traditional,
+    strip_branch_name,
+)
 
 
 def normalize_city(city: str) -> str:
@@ -24,20 +33,6 @@ def normalize_city(city: str) -> str:
     if len(city) > 2 and city.endswith("市"):
         return city[:-1]
     return city
-
-
-KNOWN_CITIES: tuple[str, ...] = (
-    "北京", "上海", "广州", "深圳", "杭州", "成都", "重庆",
-    "南京", "武汉", "西安", "长沙", "天津", "苏州", "厦门",
-    "青岛", "大连", "昆明", "贵阳", "南宁", "哈尔滨", "沈阳",
-    "郑州", "济南", "福州", "合肥", "南昌", "太原", "石家庄",
-    "长春", "兰州", "银川", "西宁", "海口", "乌鲁木齐",
-    "伊宁", "阿勒泰", "喀什", "吐鲁番", "洛阳", "烟台", "承德", "丹东", "延吉",
-    "西双版纳", "衡阳", "巴中", "拉萨", "绍兴", "嘉兴", "三亚", "大理", "丽江",
-    "钦州", "柳州", "桂林", "北海", "佛山", "潮州", "汕头", "顺德",
-    "宁波", "无锡", "温州", "泉州", "珠海", "东莞", "扬州", "淮安", "徐州",
-    "澳门", "香港", "台北",
-)
 
 KNOWN_REGIONS: tuple[str, ...] = (
     "新疆", "西藏", "内蒙古", "青海", "宁夏", "甘肃", "陕西", "山西",
@@ -80,50 +75,118 @@ def infer_region(text: str, *, explicit_prefix_only: bool = False) -> str:
     return ""
 
 
-_PAREN_BRANCH_RE = re.compile(r"[（(]\s*([^()（）]+?)\s*[）)]\s*$")
-_SEP_BRANCH_RE = re.compile(r"[\s\-—·]+([^\s\-—·()（）]{1,12}?(?:分店|总店|店))\s*$")
-
-
-def _normalize_branch_label(branch: str) -> str:
-    clean = re.sub(r"\s+", "", branch)
-    if clean.endswith("分店") and len(clean) > 2:
-        clean = clean[:-2] + "店"
-    return clean
-
-
-def extract_branch_name(name: str) -> str:
-    """从餐厅名称中提取明确的门店后缀（括号或空格/连字符分隔），无则返回空字符串"""
-    text = (name or "").strip()
-    if not text:
+def _as_str(value: Any) -> str:
+    """将高德返回字段安全转为字符串（过滤空数组 [] / dict / None，避免落库成 '{}'）"""
+    if value is None or isinstance(value, (list, dict)):
         return ""
-    m = _PAREN_BRANCH_RE.search(text)
-    if m:
-        return _normalize_branch_label(m.group(1))
-    m = _SEP_BRANCH_RE.search(text)
-    if m:
-        return _normalize_branch_label(m.group(1))
-    return ""
+    return str(value).strip()
 
 
-def strip_branch_name(name: str) -> str:
-    """去除餐厅名末尾的门店后缀，返回品牌主名（若去空则保留原名）"""
-    text = (name or "").strip()
-    if not text:
-        return ""
-    for pattern in (_PAREN_BRANCH_RE, _SEP_BRANCH_RE):
-        stripped = pattern.sub("", text).strip()
-        if stripped and stripped != text:
-            return stripped
-    return text
+_GENERIC_POI_SUBTYPES = ("中餐厅", "火锅", "烧烤", "小吃", "快餐", "菜", "面", "甜品", "西餐", "日料", "韩", "海鲜", "自助", "火锅店", "北京菜", "鲁菜", "川菜")
+
+_GENERIC_CATEGORY_SUFFIXES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            "牛羊肉泡馍",
+            "羊肉泡馍",
+            "红焖羊肉",
+            "大盘鸡炒米粉",
+            "北京烤鸭",
+            "铜锅涮肉",
+            "清真烧饼店",
+            "清真小吃",
+            "清真烧饼",
+            "清真饭店",
+            "胡辣汤",
+            "大盘鸡",
+            "炒米粉",
+            "烤鸭店",
+            "涮羊肉",
+            "炸酱面",
+            "牛肉面",
+            "羊肉汤",
+            "火锅店",
+            "烧烤店",
+            "烤肉店",
+            "饺子馆",
+            "私房菜",
+            "大饭店",
+            "大酒店",
+            "家常菜",
+            "烤鸭",
+            "泡馍",
+            "肉饼",
+            "火锅",
+            "烧烤",
+            "小吃",
+            "烧饼",
+            "拉面",
+            "面馆",
+            "饭店",
+            "饭庄",
+            "酒楼",
+            "酒家",
+            "菜馆",
+            "餐馆",
+            "餐厅",
+            "食府",
+            "小馆",
+            "老店",
+        },
+        key=len,
+        reverse=True,
+    )
+)
 
 
-def branches_conflict(name_a: str, name_b: str) -> bool:
-    """判断两家餐厅是否明确指向同一品牌下的不同分店"""
-    b_a = extract_branch_name(name_a)
-    b_b = extract_branch_name(name_b)
-    if not b_a or not b_b:
-        return False
-    return b_a != b_b and b_a not in b_b and b_b not in b_a
+def _strip_category_suffix(base_name: str) -> tuple[str, str]:
+    """剥离泛化餐饮品类尾缀，返回 (品牌词干, 尾缀)；剩余词干须至少 2 字"""
+    for suf in _GENERIC_CATEGORY_SUFFIXES:
+        if base_name.endswith(suf) and len(base_name) - len(suf) >= 2:
+            return base_name[: -len(suf)], suf
+    return base_name, ""
+
+
+def _is_generic_dining_type(poi_type: str) -> bool:
+    if not poi_type:
+        return True
+    if "餐饮相关" in poi_type and not any(k in poi_type for k in _GENERIC_POI_SUBTYPES):
+        return True
+    return False
+
+
+def _strip_known_leading_prefixes(leading: str, target_city: str = "") -> str:
+    """剥离 POI 品牌前的已知地域/清真/老字号前缀，用于辨别是否为陌生异品牌后缀店"""
+    rest = re.sub(r"\s+", "", normalize_traditional(leading))
+    prefixes = list(KNOWN_RESTAURANT_PREFIXES)
+    norm_city = normalize_city(target_city)
+    if norm_city and norm_city != "未知":
+        prefixes = [f"{norm_city}市", norm_city, *prefixes]
+    prefixes.sort(key=len, reverse=True)
+    changed = True
+    while changed and rest:
+        changed = False
+        for p in prefixes:
+            if rest.startswith(p):
+                rest = rest[len(p):]
+                changed = True
+                break
+    return rest
+
+
+def _extract_location_tokens(location_hint: str, target_city: str = "") -> list[str]:
+    if not location_hint:
+        return []
+    norm_city = normalize_city(target_city)
+    stop = {"附近", "旁边", "对面", "里面", "中国", "城区", "市中心", *(KNOWN_CITIES)}
+    if norm_city:
+        stop.update({norm_city, f"{norm_city}市"})
+    tokens: list[str] = []
+    for tok in re.split(r"[\s,，。；;、()（）\-—/]+", normalize_traditional(location_hint)):
+        tok = tok.strip()
+        if len(tok) >= 2 and tok not in stop and tok not in tokens:
+            tokens.append(tok)
+    return tokens
 
 
 @dataclass
@@ -162,75 +225,129 @@ class AmapClient:
         target_city: str = "",
         poi_city: str = "",
         poi_type: str = "",
+        *,
+        location_hint: str = "",
+        poi_address: str = "",
+        poi_district: str = "",
     ) -> float:
         """
         计算高德 POI 匹配的置信度得分 (0.0 ~ 1.0)
 
         维度：
-          1. 字符集合相似度 (Token Set Ratio) 与子串覆盖率
-          2. 餐厅名相互包含奖励
+          1. 去分店与简繁归一后的品牌主名相似度
+          2. 品牌一致/前缀加成 vs 陌生前缀同后缀（如短名老字号误匹配）惩罚
           3. 城市强约束校验（跨城施加重罚）
-          4. 餐饮分类加成
+          4. 餐饮细分类别与地址线索加权
         """
         if not query_name or not poi_name:
             return 0.0
 
-        q_clean = query_name.strip()
-        p_clean = poi_name.strip()
+        q_norm = normalize_traditional(query_name.strip())
+        p_norm = normalize_traditional(poi_name.strip())
+        q_base = strip_branch_name(q_norm) or q_norm
+        p_base = strip_branch_name(p_norm) or p_norm
 
-        # 1. 基础名称相似度计算
-        token_score = fuzz.token_set_ratio(q_clean, p_clean) / 100.0
-        partial_score = fuzz.partial_ratio(q_clean, p_clean) / 100.0
-        ratio_score = fuzz.ratio(q_clean, p_clean) / 100.0
+        # 1. 去分店后品牌主名基础相似度
+        token_score = fuzz.token_set_ratio(q_base, p_base) / 100.0
+        partial_score = fuzz.partial_ratio(q_base, p_base) / 100.0
+        ratio_score = fuzz.ratio(q_base, p_base) / 100.0
 
-        base_score = 0.5 * token_score + 0.3 * partial_score + 0.2 * ratio_score
+        base_score = 0.45 * token_score + 0.25 * partial_score + 0.30 * ratio_score
 
-        # 2. 包含匹配奖励（例如 "四季民福" in "四季民福烤鸭店(故宫店)"）
         bonus = 0.0
-        if q_clean in p_clean or p_clean in q_clean:
-            bonus += 0.15
+        penalty = 0.0
+
+        if branches_conflict(q_norm, p_norm):
+            penalty -= 0.25
+
+        # 2. 品牌关系、泛化品类后缀核验与短名老字号防同后缀偏匹配
+        q_stem, q_suf = _strip_category_suffix(q_base)
+        p_stem, p_suf = _strip_category_suffix(p_base)
+        stem_mismatch = False
+        if q_suf and p_suf:
+            if set(q_stem).isdisjoint(set(p_stem)):
+                # 仅共享泛化品类后缀（如 "唐窑羊肉泡馍" vs "西安牛羊肉泡馍"），品牌词干零重合
+                penalty -= 0.45
+                stem_mismatch = True
+            elif (
+                q_stem not in p_stem
+                and p_stem not in q_stem
+                and fuzz.ratio(q_stem, p_stem) < 50.0
+            ):
+                penalty -= 0.20
+
+        if not stem_mismatch:
+            if q_base == p_base:
+                bonus += 0.20
+            elif p_base.startswith(q_base) or q_base.startswith(p_base):
+                bonus += 0.15
+            elif p_base.endswith(q_base) and p_base != q_base:
+                leading = p_base[: len(p_base) - len(q_base)]
+                if not _strip_known_leading_prefixes(leading, target_city):
+                    bonus += 0.15
+                else:
+                    # 陌生品牌前缀+相同短后缀（如 "祥顺砂锅居" 冒充 "砂锅居"）
+                    penalty -= 0.25 if len(q_base) <= 4 else 0.10
+            elif q_base in p_base or p_base in q_base:
+                bonus += 0.08
 
         # 3. 城市一致性约束
-        city_penalty = 0.0
-        if target_city and target_city not in ("未知", ""):
-            if poi_city:
-                # 检查城市是否吻合
-                if target_city in poi_city or poi_city in target_city:
+        norm_target = normalize_city(target_city)
+        norm_poi_city = normalize_city(poi_city)
+        if norm_target and norm_target not in ("未知", ""):
+            if norm_poi_city:
+                if norm_target in norm_poi_city or norm_poi_city in norm_target:
                     bonus += 0.10
                 else:
-                    # 跨城重罚，直接拦截严重误匹配
-                    city_penalty -= 0.50
+                    penalty -= 0.50
             else:
-                city_penalty -= 0.10
+                penalty -= 0.10
 
         # 4. POI 餐饮类型加成 (05xxxx 为高德餐饮类分类代码)
         if "餐饮" in poi_type or "美食" in poi_type or poi_type.startswith("05"):
-            bonus += 0.05
+            bonus += 0.01 if _is_generic_dining_type(poi_type) else 0.05
 
-        final_score = base_score + bonus + city_penalty
+        # 5. 地址/商圈线索命中加成
+        if location_hint:
+            haystack = normalize_traditional(f"{p_norm} {poi_district} {poi_address}")
+            if any(tok in haystack for tok in _extract_location_tokens(location_hint, target_city)):
+                bonus += 0.08
+
+        final_score = base_score + bonus + penalty
         return round(min(1.0, max(0.0, final_score)), 3)
 
-    async def search_poi(
+    @staticmethod
+    def _candidate_rank_score(
+        conf: float,
+        query_name: str,
+        poi_name: str,
+        poi_type: str = "",
+        rank_index: int = 0,
+    ) -> float:
+        """多候选排序决胜分（区分均达 1.0 上限的总店/细分类别/高德原生排序）"""
+        rank_bonus = max(0.0, 0.04 - rank_index * 0.005)
+        subtype_bonus = 0.0 if _is_generic_dining_type(poi_type) else 0.02
+        q_branch = extract_branch_name(query_name)
+        p_branch = extract_branch_name(poi_name)
+        branch_bonus = 0.0
+        if q_branch and p_branch and (q_branch == p_branch or q_branch in p_branch):
+            branch_bonus = 0.05
+        elif not q_branch and "总店" in poi_name:
+            branch_bonus = 0.01
+        return conf + rank_bonus + subtype_bonus + branch_bonus
+
+    async def search_poi_candidates(
         self,
         keyword: str,
         city: str = "",
         city_limit: bool = True,
-        recall_size: int = 5,
-    ) -> GeoResult | None:
-        """
-        通过关键字搜索 POI，召回多条候选并按置信度择优
-
-        Args:
-            keyword: 搜索关键词（餐厅名）
-            city: 城市名（可选，缩小搜索范围）
-            city_limit: 是否仅返回该城市的结果
-            recall_size: 候选召回数量
-
-        Returns:
-            GeoResult 或 None
-        """
+        recall_size: int = 10,
+        *,
+        location_hint: str = "",
+    ) -> list[dict[str, Any]]:
+        """召回并评分排序后的高德 POI 候选列表（含 QPS 限流单次退避重试）"""
         if not self.api_key or not keyword.strip():
-            return None
+            return []
 
         clean_keyword = keyword.strip()
         params: dict[str, str | int] = {
@@ -248,27 +365,36 @@ class AmapClient:
 
         try:
             async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.get(f"{self.BASE_URL}/place/text", params=params)
-                resp.raise_for_status()
-                data = resp.json()
+                data: dict[str, Any] = {}
+                for attempt in range(2):
+                    resp = await client.get(f"{self.BASE_URL}/place/text", params=params)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    if (
+                        data.get("status") != "1"
+                        and "CUQPS_HAS_EXCEEDED_THE_LIMIT" in str(data.get("info") or "")
+                        and attempt == 0
+                    ):
+                        await asyncio.sleep(0.8)
+                        continue
+                    break
 
             if data.get("status") != "1":
                 logger.warning(f"高德 POI 搜索失败 [{clean_keyword}]: {data.get('info')}")
-                return None
+                return []
 
             pois = data.get("pois", [])
             if not pois:
                 logger.info(f"高德 POI 未找到: {clean_keyword} in {city}")
-                return None
+                return []
 
-            # 对多条候选进行置信度评估
-            best_poi: dict[str, Any] | None = None
-            best_confidence = -1.0
-
-            for poi in pois:
-                p_name = poi.get("name", "")
-                p_city = poi.get("cityname", "")
-                p_type = poi.get("type", "")
+            candidates: list[dict[str, Any]] = []
+            for idx, poi in enumerate(pois):
+                p_name = _as_str(poi.get("name"))
+                p_city = _as_str(poi.get("cityname"))
+                p_type = _as_str(poi.get("type"))
+                p_addr = _as_str(poi.get("address"))
+                p_district = _as_str(poi.get("adname"))
 
                 conf = self.calculate_confidence(
                     query_name=clean_keyword,
@@ -276,45 +402,87 @@ class AmapClient:
                     target_city=city,
                     poi_city=p_city,
                     poi_type=p_type,
+                    location_hint=location_hint,
+                    poi_address=p_addr,
+                    poi_district=p_district,
+                )
+                rank_score = self._candidate_rank_score(
+                    conf, clean_keyword, p_name, p_type, rank_index=idx
+                )
+                location = _as_str(poi.get("location")) or "0,0"
+                parts = location.split(",", 1)
+                try:
+                    lng_val = float(parts[0])
+                    lat_val = float(parts[1]) if len(parts) > 1 else 0.0
+                except ValueError:
+                    lng_val, lat_val = 0.0, 0.0
+
+                geo = GeoResult(
+                    name=p_name or clean_keyword,
+                    address=p_addr,
+                    city=p_city or city,
+                    district=p_district,
+                    latitude=lat_val,
+                    longitude=lng_val,
+                    source="poi",
+                    confidence=conf,
+                    is_verified=conf >= self.CONFIDENCE_HIGH,
+                )
+                candidates.append(
+                    {
+                        "geo": geo,
+                        "confidence": conf,
+                        "rank_score": rank_score,
+                        "is_generic_type": _is_generic_dining_type(p_type),
+                    }
                 )
 
-                if conf > best_confidence:
-                    best_confidence = conf
-                    best_poi = poi
-
-            # 门禁过滤：置信度过低时坚决拒绝采纳
-            if best_confidence < self.CONFIDENCE_LOW or not best_poi:
-                logger.warning(
-                    f"高德 POI 拒绝采纳 (置信度过低 {best_confidence:.2f} < {self.CONFIDENCE_LOW}): "
-                    f"{clean_keyword} (Top Candidate: {best_poi.get('name') if best_poi else 'None'})"
-                )
-                return None
-
-            location = best_poi.get("location", "0,0")
-            lng_str, lat_str = location.split(",")
-            is_verified = best_confidence >= self.CONFIDENCE_HIGH
-
-            result = GeoResult(
-                name=best_poi.get("name", clean_keyword),
-                address=best_poi.get("address", ""),
-                city=best_poi.get("cityname", city) or city,
-                district=best_poi.get("adname", ""),
-                latitude=float(lat_str),
-                longitude=float(lng_str),
-                source="poi",
-                confidence=best_confidence,
-                is_verified=is_verified,
-            )
-
-            logger.info(
-                f"高德 POI 匹配成功 (conf={result.confidence:.2f}, verified={result.is_verified}): "
-                f"{clean_keyword} → {result.name} ({result.address})"
-            )
-            return result
+            candidates.sort(key=lambda item: item["rank_score"], reverse=True)
+            return candidates
 
         except Exception as e:
             logger.error(f"高德 API 请求异常 [{clean_keyword}]: {e}")
+            return []
+
+    async def search_poi(
+        self,
+        keyword: str,
+        city: str = "",
+        city_limit: bool = True,
+        recall_size: int = 10,
+        *,
+        location_hint: str = "",
+    ) -> GeoResult | None:
+        """
+        通过关键字搜索 POI，召回多条候选并按置信度与排序决胜分择优
+        """
+        clean_keyword = keyword.strip()
+        candidates = await self.search_poi_candidates(
+            keyword=clean_keyword,
+            city=city,
+            city_limit=city_limit,
+            recall_size=recall_size,
+            location_hint=location_hint,
+        )
+        if not candidates:
             return None
+
+        top = candidates[0]
+        best_confidence = top["confidence"]
+        result: GeoResult = top["geo"]
+
+        if best_confidence < self.CONFIDENCE_LOW:
+            logger.warning(
+                f"高德 POI 拒绝采纳 (置信度过低 {best_confidence:.2f} < {self.CONFIDENCE_LOW}): "
+                f"{clean_keyword} (Top Candidate: {result.name})"
+            )
+            return None
+
+        logger.info(
+            f"高德 POI 匹配成功 (conf={result.confidence:.2f}, verified={result.is_verified}): "
+            f"{clean_keyword} → {result.name} ({result.address})"
+        )
+        return result
 
     async def geocode(self, address: str, city: str = "") -> GeoResult | None:
         """
@@ -351,9 +519,9 @@ class AmapClient:
                 return None
 
             geo = geocodes[0]
-            location = geo.get("location", "0,0")
+            location = _as_str(geo.get("location")) or "0,0"
             lng_str, lat_str = location.split(",")
-            level = geo.get("level", "")
+            level = _as_str(geo.get("level"))
 
             # 城市级降级还是具体门牌
             is_city_level = level in ("市", "城市", "省", "区县")
@@ -361,9 +529,9 @@ class AmapClient:
 
             return GeoResult(
                 name="",
-                address=geo.get("formatted_address", address),
-                city=geo.get("city", city) or city,
-                district=geo.get("district", ""),
+                address=_as_str(geo.get("formatted_address")) or address,
+                city=_as_str(geo.get("city")) or city,
+                district=_as_str(geo.get("district")),
                 latitude=float(lat_str),
                 longitude=float(lng_str),
                 source=source,
@@ -397,7 +565,7 @@ class AmapClient:
             city = self._guess_city(location_hint)
 
         # 1. 优先 POI 搜索（带置信度门禁）
-        result = await self.search_poi(name, city=city)
+        result = await self.search_poi(name, city=city, location_hint=location_hint)
         if result and result.is_verified:
             return result
 

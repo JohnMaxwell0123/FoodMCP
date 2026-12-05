@@ -20,6 +20,7 @@ from collections import defaultdict, deque
 import hmac
 import json
 import os
+import sys
 import time
 import uuid
 from typing import Any
@@ -45,7 +46,7 @@ from src.geocode.amap_client import normalize_city
 from src.models.entities import DiningOutcome, Sentiment
 from src.storage.pg_store import PostgresStore
 from src.storage.neo4j_store import Neo4jStore
-from src.storage.vector_store import VectorStore
+from src.storage.vector_store import create_vector_store
 
 # 初始化 MCP Server
 app = Server("bilibili-food-mcp")
@@ -53,7 +54,7 @@ app = Server("bilibili-food-mcp")
 # 全局服务实例（在 startup 中初始化）
 pg = PostgresStore()
 neo4j_store = Neo4jStore()
-vector = VectorStore()
+vector = create_vector_store()
 llm = LLMClient()
 
 # 两家餐厅各自至少有这么多条菜品判定，对比工具才给出孰优孰劣的结论
@@ -169,7 +170,7 @@ async def list_tools() -> list[Tool]:
             description=(
                 "获取一位美食UP主的探店画像：城市足迹、常探菜系、判定分布与代表性原话。"
                 "selectivity 只描述这位UP主给出踩雷的频率（表达风格），不代表可信度；"
-                "可信度尚未计算。"
+                "返回同行校准 peer_agreement、食客反馈一致率 diner_feedback 与样本达标时的合成 credibility。"
             ),
             inputSchema={
                 "type": "object",
@@ -1029,20 +1030,35 @@ async def _report_dining_outcome(args: dict) -> dict:
 
 
 async def startup() -> None:
-    """初始化存储连接"""
+    """初始化存储连接（各后端独立容错，单容器 pgvector 下 Neo4j 离线不阻断向量检索）"""
     strict = os.getenv("MCP_STRICT_STORAGE", "false").lower() in ("true", "1", "yes")
+    errors: list[tuple[str, Exception]] = []
+
     try:
         await pg.connect()
         await pg.init_tables()  # 幂等；升级后先启动 MCP Server 时也会建好反馈表、补齐证据字段
+    except Exception as e:
+        errors.append(("PostgreSQL", e))
+
+    try:
         await neo4j_store.connect()
+    except Exception as e:
+        errors.append(("Neo4j", e))
+
+    try:
         vector.connect()
         vector.init_collection()
-        logger.info("MCP Server 存储后端初始化完成")
     except Exception as e:
+        errors.append(("VectorStore", e))
+
+    if errors:
+        detail = "; ".join(f"{name}: {err}" for name, err in errors)
         if strict:
-            logger.error(f"MCP Server 存储后端初始化失败 (STRICT 模式终止): {e}")
-            raise RuntimeError(f"存储后端连接失败: {e}") from e
-        logger.warning(f"部分存储后端初始化失败 (可降级运行): {e}")
+            logger.error(f"MCP Server 存储后端初始化失败 (STRICT 模式终止): {detail}")
+            raise RuntimeError(f"存储后端连接失败: {detail}") from errors[0][1]
+        logger.warning(f"部分存储后端初始化失败 (可降级运行): {detail}")
+    else:
+        logger.info("MCP Server 存储后端初始化完成")
 
 
 async def main() -> None:
@@ -1054,5 +1070,12 @@ async def main() -> None:
         await app.run(read_stream, write_stream, app.create_initialization_options())
 
 
-if __name__ == "__main__":
+def run() -> None:
+    """Windows 下切换 SelectorEventLoop 以兼容 psycopg3 异步驱动，并启动 stdio MCP Server"""
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     asyncio.run(main())
+
+
+if __name__ == "__main__":
+    run()

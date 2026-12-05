@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 from unittest.mock import NonCallableMock
 
 from loguru import logger
@@ -23,6 +22,7 @@ from src.collector.bilibili_client import BilibiliClient
 from src.collector.subtitle_extractor import SubtitleExtractor
 from src.collector.video_filter import VideoFilter
 from src.evidence.cuisine import normalize_cuisine
+from src.evidence.normalize import match_dish_in_restaurant
 from src.evidence.quotes import format_timestamp, locate_quote, published_date
 from src.evidence.sponsorship import detect_sponsorship
 from src.extractor.llm_client import LLMClient
@@ -33,7 +33,7 @@ from src.models.entities import (
 )
 from src.storage.pg_store import PostgresStore
 from src.storage.neo4j_store import Neo4jStore
-from src.storage.vector_store import VectorStore
+from src.storage.vector_store import create_vector_store
 from src.geocode.amap_client import AmapClient, infer_city, infer_region, normalize_city
 
 
@@ -48,7 +48,7 @@ class PipelineRunner:
         self.llm = LLMClient()
         self.pg = PostgresStore()
         self.neo4j = Neo4jStore()
-        self.vector = VectorStore()
+        self.vector = create_vector_store()
         self.amap = AmapClient()
         self._audio_downloader = None
         self._whisper = None
@@ -451,18 +451,77 @@ class PipelineRunner:
                 await self.neo4j.merge_restaurant(restaurant)
 
             dish_names = [d.name for d in ext_rest.dishes]
-            pending_vectors: list[tuple[dict, str]] = []
+            existing_dishes: list[dict[str, str]] = []
+            finder = getattr(self.pg, "find_dishes_by_restaurant", None)
+            if callable(finder):
+                try:
+                    raw_dishes = await finder(restaurant.id)
+                    if isinstance(raw_dishes, list):
+                        existing_dishes = [
+                            dict(d) for d in raw_dishes if isinstance(d, dict) and d.get("name")
+                        ]
+                except Exception as e:
+                    logger.warning(f"查询餐厅已有菜品失败，跳过变体匹配: {e}")
+
+            used_dish_ids: set[str] = set()
+            stored_quote_meta: dict[str, tuple[bool, int]] = {}
+            pending_vectors_by_id: dict[str, tuple[dict, str]] = {}
+
             for ext_dish in ext_rest.dishes:
+                matched_dish, match_kind = match_dish_in_restaurant(
+                    ext_dish.name,
+                    existing_dishes,
+                    exclude_ids=used_dish_ids,
+                    allow_tier1_excluded=True,
+                )
+                canonical_dish_name = matched_dish["name"] if matched_dish else ext_dish.name
+                if matched_dish and canonical_dish_name != ext_dish.name:
+                    logger.info(
+                        f"同店菜品变体归一化 ({match_kind}): {ext_dish.name} -> {canonical_dish_name}"
+                    )
+
                 # 存储菜品
                 sentiment_map = {"推荐": 0.8, "一般": 0.0, "踩雷": -0.8}
                 dish = Dish(
-                    name=ext_dish.name,
+                    name=canonical_dish_name,
                     restaurant_id=restaurant.id,
                     price=float(ext_dish.price) if ext_dish.price.replace(".", "").isdigit() else None,
                     avg_sentiment=sentiment_map.get(ext_dish.verdict, 0.0),
                 )
                 persisted_dish_id = await self.pg.upsert_dish(dish)
                 dish.id = persisted_dish_id  # 统一使用已持久化的唯一 ID
+
+                match = locate_quote(
+                    ext_dish.original_quote,
+                    transcript,
+                    dish_name=ext_dish.name,
+                    peer_dish_names=[n for n in dish_names if n != ext_dish.name],
+                )
+                quote_quality = (match.verified, len(ext_dish.original_quote))
+
+                if persisted_dish_id in used_dish_ids:
+                    prev_verified, prev_len = stored_quote_meta[persisted_dish_id]
+                    if quote_quality <= (prev_verified, prev_len):
+                        logger.info(
+                            f"同视频同规范菜品已存在更优记录，跳过重复写入: {ext_dish.name}"
+                        )
+                        continue
+                    if match.verified and not prev_verified:
+                        verified_count += 1
+                else:
+                    used_dish_ids.add(persisted_dish_id)
+                    if not matched_dish:
+                        existing_dishes.append(
+                            {"id": persisted_dish_id, "name": canonical_dish_name}
+                        )
+                    if match.verified:
+                        verified_count += 1
+                    elif match.dish_attributed is False:
+                        logger.info(f"原话疑似串菜归属不符（标记为未核验）: {ext_dish.name}")
+                    else:
+                        logger.info(f"原话未能在字幕中找到（标记为未核验）: {ext_dish.name}")
+
+                stored_quote_meta[persisted_dish_id] = quote_quality
 
                 # 存储评价
                 sentiment_enum = {
@@ -475,19 +534,6 @@ class PipelineRunner:
                     k: v for k, v in ext_dish.aspects.items()
                     if k in ("taste", "texture", "portion", "presentation", "value")
                 })
-
-                match = locate_quote(
-                    ext_dish.original_quote,
-                    transcript,
-                    dish_name=ext_dish.name,
-                    peer_dish_names=[n for n in dish_names if n != ext_dish.name],
-                )
-                if match.verified:
-                    verified_count += 1
-                elif match.dish_attributed is False:
-                    logger.info(f"原话疑似串菜归属不符（标记为未核验）: {ext_dish.name}")
-                else:
-                    logger.info(f"原话未能在字幕中找到（标记为未核验）: {ext_dish.name}")
 
                 review = Review(
                     id=make_review_id(up.id, dish.id, video.bvid),
@@ -513,21 +559,22 @@ class PipelineRunner:
                     await self.neo4j.merge_dish(dish, restaurant.id)
                     await self.neo4j.create_review_relations(review, video.bvid)
 
-                    embedding_text = f"{ext_dish.name}: {ext_dish.original_quote}"
-                    pending_vectors.append((
+                    embedding_text = f"{canonical_dish_name}: {ext_dish.original_quote}"
+                    pending_vectors_by_id[review.id] = (
                         {
                             "id": review.id,
                             "review_id": review.id,
-                            "dish_name": ext_dish.name,
-                            "restaurant_name": ext_rest.name,
+                            "dish_name": canonical_dish_name,
+                            "restaurant_name": restaurant.name,
                             # 与 PG 用同一个城市（未传 --city 时取地理编码结果），否则语义检索永远搜不到
                             "city": restaurant.city if restaurant.city != "未知" else "",
                             "sentiment": ext_dish.verdict,
                             "text": embedding_text[:2000],
                         },
                         embedding_text,
-                    ))
+                    )
 
+            pending_vectors = list(pending_vectors_by_id.values())
             if not self.pg_only and pending_vectors:
                 try:
                     embeddings = await self._embed_texts([txt for _, txt in pending_vectors])

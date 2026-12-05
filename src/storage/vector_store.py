@@ -142,3 +142,19 @@ class VectorStore:
                 "text": hit.entity.get("text"),
             })
         return hits
+
+
+def create_vector_store(
+    backend: str | None = None,
+    *,
+    dimension: int | None = None,
+):
+    """按配置创建向量存储实例（支持 pgvector 单容器与 milvus）"""
+    selected = (backend or settings.vector.backend or "pgvector").strip().lower()
+    if selected == "milvus":
+        return VectorStore(dimension=dimension)
+    if selected == "pgvector":
+        from src.storage.pgvector_store import PgVectorStore
+
+        return PgVectorStore(dimension=dimension)
+    raise ValueError(f"不支持的向量存储后端: {selected}")

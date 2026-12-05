@@ -8,14 +8,19 @@ PostgreSQL 存储
 from __future__ import annotations
 
 import json
-from contextlib import asynccontextmanager
 from typing import Any
 
 from loguru import logger
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row
+from rapidfuzz import fuzz
 
 from config.settings import settings
+from src.evidence.normalize import (
+    is_valid_restaurant_alias,
+    normalize_traditional,
+    restaurant_core_name,
+)
 from src.geocode.amap_client import (
     branches_conflict,
     extract_branch_name,
@@ -24,6 +29,7 @@ from src.geocode.amap_client import (
 )
 from src.models.entities import (
     DiningOutcome, Dish, PipelineTask, Restaurant, Review, TaskStatus, UPMaster,
+    make_review_id,
 )
 
 # 数据库初始化 DDL
@@ -265,27 +271,31 @@ class PostgresStore:
         latitude: float = 0,
         longitude: float = 0,
         geo_verified: bool = False,
+        *,
+        force: bool = False,
     ) -> None:
-        """更新餐厅的地理信息（不允许未核验的低置信度结果覆盖已核验记录）"""
+        """更新餐厅的地理信息（不允许未核验的低置信度结果覆盖已核验记录，显式 force 时允许高置信重核验覆盖）"""
         sql = """
             UPDATE restaurants
             SET address = %s, city = %s, district = %s,
                 latitude = %s, longitude = %s, geo_verified = %s, updated_at = NOW()
             WHERE id = %s AND (NOT COALESCE(geo_verified, FALSE) OR %s)
         """
+        allow_override = True if force else geo_verified
         async with self._conn.cursor() as cur:
             await cur.execute(
                 sql,
                 (
                     address, city, district, latitude, longitude,
-                    geo_verified, restaurant_id, geo_verified,
+                    geo_verified, restaurant_id, allow_override,
                 ),
             )
 
     async def find_restaurant_by_name(self, name: str, city: str = "") -> dict | None:
-        """按名称查找餐厅（已知城市时严格同城消歧，且不把明确不同的分店误合并）"""
+        """按名称查找餐厅（已知城市时严格同城消歧，支持前缀别名双向匹配且不合并冲突分店）"""
         clean_name = name.strip()
-        base_name = strip_branch_name(clean_name)
+        base_name = strip_branch_name(clean_name) or clean_name
+        core_name = restaurant_core_name(clean_name) or base_name
         target_branch = extract_branch_name(clean_name)
         norm_city = normalize_city(city)
 
@@ -294,15 +304,26 @@ class PostgresStore:
                 return None
             candidates = [
                 r for r in rows
-                if isinstance(r, dict) and not branches_conflict(clean_name, str(r.get("name", "")))
+                if isinstance(r, dict)
+                and not branches_conflict(clean_name, str(r.get("name", "")))
+                and is_valid_restaurant_alias(clean_name, str(r.get("name", "")))
             ]
             if not candidates:
                 return None
-            if target_branch:
-                for r in candidates:
-                    if extract_branch_name(str(r.get("name", ""))) == target_branch:
-                        return r
-            return candidates[0]
+
+            def _rank(r: dict[str, Any]) -> tuple[int, int, float, int]:
+                r_name = str(r.get("name", ""))
+                r_branch = extract_branch_name(r_name)
+                branch_rank = 0 if (target_branch and r_branch == target_branch) else 1
+                core_rank = 0 if restaurant_core_name(r_name) == core_name else 1
+                sim = fuzz.ratio(
+                    normalize_traditional(base_name),
+                    normalize_traditional(strip_branch_name(r_name) or r_name),
+                )
+                geo_rank = 0 if r.get("geo_verified") else 1
+                return (branch_rank, core_rank, -sim, geo_rank)
+
+            return min(candidates, key=_rank)
 
         async with self._conn.cursor(row_factory=dict_row) as cur:
             if norm_city and norm_city != "未知":
@@ -324,10 +345,19 @@ class PostgresStore:
                 if row:
                     return row
 
-                # 3. 同城模糊匹配（按品牌主名召回并过滤不同分店；不降级到跨城）
+                # 3. 同城双向子串与核心名模糊召回（严格携带城市约束，绝不降级到跨城）
                 await cur.execute(
-                    "SELECT * FROM restaurants WHERE name ILIKE %s AND city IN (%s, %s) LIMIT 10",
-                    (f"%{base_name}%", norm_city, f"{norm_city}市"),
+                    """
+                    SELECT * FROM restaurants
+                    WHERE city IN (%s, %s)
+                      AND (
+                        name ILIKE %s
+                        OR name ILIKE %s
+                        OR (char_length(name) >= 2 AND %s ILIKE ('%%' || name || '%%'))
+                      )
+                    LIMIT 20
+                    """,
+                    (norm_city, f"{norm_city}市", f"%{base_name}%", f"%{core_name}%", base_name),
                 )
                 return _pick_non_conflicting(await cur.fetchall())
 
@@ -341,8 +371,14 @@ class PostgresStore:
                 return row
 
             await cur.execute(
-                "SELECT * FROM restaurants WHERE name ILIKE %s LIMIT 10",
-                (f"%{base_name}%",),
+                """
+                SELECT * FROM restaurants
+                WHERE name ILIKE %s
+                   OR name ILIKE %s
+                   OR (char_length(name) >= 2 AND %s ILIKE ('%%' || name || '%%'))
+                LIMIT 20
+                """,
+                (f"%{base_name}%", f"%{core_name}%", base_name),
             )
             return _pick_non_conflicting(await cur.fetchall())
 
@@ -562,6 +598,22 @@ class PostgresStore:
                    quote_verified, video_published_at
             FROM reviews
             ORDER BY video_bvid
+        """
+        async with self._conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(sql)
+            return await cur.fetchall()
+
+    async def list_reviews_for_vector_sync(self) -> list[dict]:
+        """列出全部评价的向量化元数据，供增量同步至 pgvector / Milvus"""
+        sql = """
+            SELECT r.id, r.raw_text, r.sentiment,
+                   d.name AS dish_name,
+                   rest.name AS restaurant_name,
+                   rest.city AS city
+            FROM reviews r
+            JOIN dishes d ON r.dish_id = d.id
+            JOIN restaurants rest ON r.restaurant_id = rest.id
+            ORDER BY rest.name, d.name, r.created_at
         """
         async with self._conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(sql)
@@ -816,3 +868,266 @@ class PostgresStore:
         async with self._conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(sql, tuple(params))
             return await cur.fetchall()
+
+    # =========================================================
+    # 实体清洗与归并事务工具
+    # =========================================================
+
+    async def list_all_restaurants_with_stats(self) -> list[dict]:
+        """列出全部餐厅及其菜品数、评价数、去重 UP 主数"""
+        sql = """
+            SELECT r.*,
+                   COUNT(DISTINCT d.id) AS dish_count,
+                   COUNT(DISTINCT rv.id) AS review_count,
+                   COUNT(DISTINCT rv.up_master_id) AS up_count
+            FROM restaurants r
+            LEFT JOIN dishes d ON d.restaurant_id = r.id
+            LEFT JOIN reviews rv ON rv.restaurant_id = r.id
+            GROUP BY r.id
+            ORDER BY r.city, r.name
+        """
+        async with self._conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(sql)
+            return await cur.fetchall()
+
+    async def list_all_dishes_with_reviews(self) -> list[dict]:
+        """列出全部菜品及其所属餐厅和评价视频列表（供同店变体安全合并分析）"""
+        sql = """
+            SELECT d.id, d.name, d.restaurant_id, d.category, d.price, d.avg_sentiment,
+                   r.name AS restaurant_name, r.city AS restaurant_city,
+                   COUNT(DISTINCT rv.id) AS review_count,
+                   COUNT(DISTINCT rv.up_master_id) AS up_count,
+                   COALESCE(
+                       ARRAY_AGG(DISTINCT rv.video_bvid) FILTER (WHERE rv.video_bvid IS NOT NULL),
+                       ARRAY[]::varchar[]
+                   ) AS video_bvids
+            FROM dishes d
+            JOIN restaurants r ON r.id = d.restaurant_id
+            LEFT JOIN reviews rv ON rv.dish_id = d.id
+            GROUP BY d.id, d.name, d.restaurant_id, d.category, d.price, d.avg_sentiment,
+                     r.name, r.city
+            ORDER BY r.name, d.name
+        """
+        async with self._conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(sql)
+            return await cur.fetchall()
+
+    async def _merge_dishes_with_cursor(
+        self,
+        cur: Any,
+        keep_dish_id: str,
+        drop_dish_ids: list[str],
+        target_restaurant_id: str | None = None,
+    ) -> dict[str, int]:
+        """在已有事务游标中把 drop_dish_ids 合并至 keep_dish_id 并幂等重算 review.id"""
+        drops = [did for did in drop_dish_ids if did and did != keep_dish_id]
+        if not drops:
+            return {"migrated_reviews": 0, "dedup_dropped_reviews": 0, "dropped_dishes": 0}
+
+        if target_restaurant_id is None:
+            await cur.execute("SELECT restaurant_id FROM dishes WHERE id = %s", (keep_dish_id,))
+            keep_row = await cur.fetchone()
+            target_restaurant_id = keep_row["restaurant_id"] if keep_row else ""
+
+        await cur.execute(
+            "SELECT * FROM reviews WHERE dish_id = ANY(%s) ORDER BY created_at ASC",
+            (drops,),
+        )
+        drop_reviews = await cur.fetchall()
+
+        migrated = 0
+        dedup_dropped = 0
+        for rev in drop_reviews:
+            old_id = rev["id"]
+            new_id = make_review_id(rev["up_master_id"], keep_dish_id, rev["video_bvid"])
+
+            await cur.execute(
+                "SELECT id, quote_verified, raw_text FROM reviews WHERE id = %s",
+                (new_id,),
+            )
+            existing = await cur.fetchone()
+            if existing:
+                old_score = (bool(rev.get("quote_verified")), len(rev.get("raw_text") or ""))
+                cur_score = (bool(existing.get("quote_verified")), len(existing.get("raw_text") or ""))
+                if old_score > cur_score:
+                    await cur.execute(
+                        """
+                        UPDATE reviews
+                        SET timestamp = %s, timestamp_seconds = %s, quote_verified = %s,
+                            video_published_at = COALESCE(NULLIF(%s, ''), video_published_at),
+                            is_sponsored = %s, sponsorship_signal = %s,
+                            raw_text = %s, sentiment = %s, sentiment_score = %s, aspects = %s::jsonb
+                        WHERE id = %s
+                        """,
+                        (
+                            rev["timestamp"], rev["timestamp_seconds"], rev["quote_verified"],
+                            rev["video_published_at"], rev["is_sponsored"], rev["sponsorship_signal"],
+                            rev["raw_text"], rev["sentiment"], rev["sentiment_score"],
+                            json.dumps(rev["aspects"], ensure_ascii=False)
+                            if isinstance(rev["aspects"], dict) else rev["aspects"],
+                            new_id,
+                        ),
+                    )
+                await self._repoint_dining_outcomes(cur, old_id, new_id)
+                await cur.execute("DELETE FROM reviews WHERE id = %s", (old_id,))
+                dedup_dropped += 1
+            else:
+                await cur.execute(
+                    """
+                    INSERT INTO reviews (
+                        id, up_master_id, dish_id, restaurant_id, video_bvid,
+                        timestamp, timestamp_seconds, quote_verified, video_published_at,
+                        is_sponsored, sponsorship_signal, raw_text, sentiment,
+                        sentiment_score, aspects, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                    """,
+                    (
+                        new_id, rev["up_master_id"], keep_dish_id,
+                        target_restaurant_id or rev["restaurant_id"], rev["video_bvid"],
+                        rev["timestamp"], rev["timestamp_seconds"], rev["quote_verified"],
+                        rev["video_published_at"], rev["is_sponsored"], rev["sponsorship_signal"],
+                        rev["raw_text"], rev["sentiment"], rev["sentiment_score"],
+                        json.dumps(rev["aspects"], ensure_ascii=False)
+                        if isinstance(rev["aspects"], dict) else rev["aspects"],
+                        rev["created_at"],
+                    ),
+                )
+                await self._repoint_dining_outcomes(cur, old_id, new_id)
+                await cur.execute("DELETE FROM reviews WHERE id = %s", (old_id,))
+                migrated += 1
+
+        await cur.execute("DELETE FROM dishes WHERE id = ANY(%s)", (drops,))
+        await cur.execute(
+            """
+            UPDATE dishes SET avg_sentiment = COALESCE(
+                (SELECT ROUND(AVG(sentiment_score)::numeric, 2) FROM reviews WHERE dish_id = %s),
+                avg_sentiment
+            )
+            WHERE id = %s
+            """,
+            (keep_dish_id, keep_dish_id),
+        )
+        return {
+            "migrated_reviews": migrated,
+            "dedup_dropped_reviews": dedup_dropped,
+            "dropped_dishes": len(drops),
+        }
+
+    @staticmethod
+    async def _repoint_dining_outcomes(cur: Any, old_review_id: str, new_review_id: str) -> None:
+        await cur.execute(
+            "SELECT id, reporter_id FROM dining_outcomes WHERE review_id = %s",
+            (old_review_id,),
+        )
+        outcomes = await cur.fetchall()
+        for out in outcomes:
+            rep = out.get("reporter_id") or ""
+            if rep:
+                await cur.execute(
+                    "SELECT 1 FROM dining_outcomes WHERE review_id = %s AND reporter_id = %s",
+                    (new_review_id, rep),
+                )
+                if await cur.fetchone():
+                    await cur.execute("DELETE FROM dining_outcomes WHERE id = %s", (out["id"],))
+                    continue
+            await cur.execute(
+                "UPDATE dining_outcomes SET review_id = %s WHERE id = %s",
+                (new_review_id, out["id"]),
+            )
+
+    async def merge_dishes(self, keep_dish_id: str, drop_dish_ids: list[str]) -> dict[str, int]:
+        """事务性合并同店菜品变体：迁移评价、按确定性主键去重并重算菜品情感分"""
+        async with self._conn.transaction():
+            async with self._conn.cursor(row_factory=dict_row) as cur:
+                return await self._merge_dishes_with_cursor(cur, keep_dish_id, drop_dish_ids)
+
+    async def merge_restaurants(
+        self, keep_restaurant_id: str, drop_restaurant_ids: list[str]
+    ) -> dict[str, int]:
+        """事务性合并重复餐厅（同名或规范名碰撞菜品自动归并，删除冗余餐厅）"""
+        drops = [rid for rid in drop_restaurant_ids if rid and rid != keep_restaurant_id]
+        if not drops:
+            return {"merged_restaurants": 0, "merged_dishes": 0, "migrated_reviews": 0}
+
+        stats = {"merged_restaurants": 0, "merged_dishes": 0, "migrated_reviews": 0}
+        async with self._conn.transaction():
+            async with self._conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    "SELECT id, name FROM dishes WHERE restaurant_id = %s",
+                    (keep_restaurant_id,),
+                )
+                keep_by_name = {r["name"]: r["id"] for r in await cur.fetchall()}
+
+                for drop_rid in drops:
+                    await cur.execute(
+                        "SELECT id, name FROM dishes WHERE restaurant_id = %s",
+                        (drop_rid,),
+                    )
+                    for d_row in await cur.fetchall():
+                        if d_row["name"] in keep_by_name:
+                            res = await self._merge_dishes_with_cursor(
+                                cur,
+                                keep_by_name[d_row["name"]],
+                                [d_row["id"]],
+                                target_restaurant_id=keep_restaurant_id,
+                            )
+                            stats["merged_dishes"] += res["dropped_dishes"]
+                            stats["migrated_reviews"] += res["migrated_reviews"]
+                        else:
+                            await cur.execute(
+                                "UPDATE dishes SET restaurant_id = %s WHERE id = %s",
+                                (keep_restaurant_id, d_row["id"]),
+                            )
+                            await cur.execute(
+                                "UPDATE reviews SET restaurant_id = %s WHERE dish_id = %s",
+                                (keep_restaurant_id, d_row["id"]),
+                            )
+                            keep_by_name[d_row["name"]] = d_row["id"]
+
+                    await cur.execute(
+                        "UPDATE reviews SET restaurant_id = %s WHERE restaurant_id = %s",
+                        (keep_restaurant_id, drop_rid),
+                    )
+                    await cur.execute("DELETE FROM restaurants WHERE id = %s", (drop_rid,))
+                    stats["merged_restaurants"] += 1
+        return stats
+
+    async def delete_restaurant(self, restaurant_id: str) -> dict[str, int]:
+        """事务性删除指定餐厅及其下属菜品、评价与餐后反馈（用于清理历史遗留错误样本）"""
+        async with self._conn.transaction():
+            async with self._conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    DELETE FROM dining_outcomes
+                    WHERE review_id IN (SELECT id FROM reviews WHERE restaurant_id = %s)
+                    """,
+                    (restaurant_id,),
+                )
+                deleted_outcomes = cur.rowcount
+                await cur.execute("DELETE FROM reviews WHERE restaurant_id = %s", (restaurant_id,))
+                deleted_reviews = cur.rowcount
+                await cur.execute("DELETE FROM dishes WHERE restaurant_id = %s", (restaurant_id,))
+                deleted_dishes = cur.rowcount
+                await cur.execute("DELETE FROM restaurants WHERE id = %s", (restaurant_id,))
+                deleted_restaurants = cur.rowcount
+        return {
+            "restaurants": deleted_restaurants,
+            "dishes": deleted_dishes,
+            "reviews": deleted_reviews,
+            "dining_outcomes": deleted_outcomes,
+        }
+
+    async def fix_malformed_geo_fields(self) -> int:
+        """清理高德空数组曾序列化落库的 '{}' / '[]' 脏地理字段"""
+        async with self._conn.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE restaurants
+                SET district = CASE WHEN district IN ('{}', '[]') THEN '' ELSE district END,
+                    address = CASE WHEN address IN ('{}', '[]') THEN '' ELSE address END,
+                    updated_at = NOW()
+                WHERE district IN ('{}', '[]') OR address IN ('{}', '[]')
+                """
+            )
+            return cur.rowcount

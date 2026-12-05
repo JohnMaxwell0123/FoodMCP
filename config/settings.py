@@ -88,6 +88,15 @@ class MilvusSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="MILVUS_", extra="ignore")
 
 
+class VectorSettings(BaseSettings):
+    """向量检索后端切换配置（默认 pgvector 单容器，可切 milvus）"""
+
+    backend: Literal["pgvector", "milvus"] = "pgvector"
+    table: str = "review_embeddings"
+
+    model_config = SettingsConfigDict(env_prefix="VECTOR_", extra="ignore")
+
+
 class AmapSettings(BaseSettings):
     """高德地图 API 配置"""
 
@@ -122,6 +131,7 @@ class AppSettings(BaseSettings):
     neo4j: Neo4jSettings = Field(default_factory=Neo4jSettings)
     postgres: PostgresSettings = Field(default_factory=PostgresSettings)
     milvus: MilvusSettings = Field(default_factory=MilvusSettings)
+    vector: VectorSettings = Field(default_factory=VectorSettings)
     amap: AmapSettings = Field(default_factory=AmapSettings)
     whisper: WhisperSettings = Field(default_factory=WhisperSettings)
 

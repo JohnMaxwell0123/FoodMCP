@@ -2,12 +2,32 @@
 
 > **项目名称：** B站探店视频深度解析与 Agent MCP 服务
 > **最后更新：** 2026-12-06
-> **当前阶段：** Phase 2.4 — `--pg-only` 轻量入库、Docker 真实三库探针验证与多 UP 主北京实测闭环（已完成）→ 餐后真实反馈积累与菜品名变体归一化
-> **整体进度：** MVP 与 Phase 2 全部工程基建、Docker 真实三库探针及 5 位 UP 主同城交集实测闭环已跑通（`--pg-only` 模式、37 支真实视频 260 条评价联调、`trust_report --update-db` 实测、4 项真实缺陷修复与回归保护）
+> **当前阶段：** Phase 3.0 — 实体归一化、高德短名老字号精修与 `pgvector` 单容器向量检索升级（已完成）→ 真实 Agent (Claude Desktop / Cursor) 消费与第③层餐后反馈闭环
+> **整体进度：** 在 Phase 2 基础上完成同店菜品变体归并、餐厅前缀别名双向匹配、高德短名老字号与品类后缀防误配精修、存量 19→17 店 / 207→180 菜 / 260→248 评价清洗（共享菜由 47 提升至 59 道），并落地 `pgvector` 单容器默认向量后端与全量 248 条评价语义检索验证；全套自动化测试扩展至 **134/134 通过**。
 
 ---
 
 ## 🏗️ 已完成的工作
+
+### 2026-12-06 — Phase 3.0：实体归一化、高德短名老字号精修与 `pgvector` 单容器向量检索升级
+
+**完成内容：** 攻克实采联调沉淀的菜品近义/异体字变体分散、餐厅前缀单向匹配与高德短名老字号/品类后缀误配三项实体质量长尾问题，完成存量数据库事务性清洗（清理 2 家历史遗留错标样本、合并 14 组菜品变体、修正 2 家北京老字号 POI），并将向量检索默认后端升级为 `pgvector` 单容器架构（保留 `VECTOR_BACKEND=milvus` 切换兼容），跑通 248 条评价全量向量化、语义检索与单容器 MCP Server 联调。全套非集成测试扩展至 **134/134 通过**，收尾执行 `docker compose stop` 确认 0 容器运行。
+- [x] **实体归一化与同店变体归并 (`src/evidence/normalize.py`, `src/storage/pg_store.py`, `src/pipeline/runner.py`)**：
+  - 新增 `canonical_dish_key`（简繁/异体字 `熘→溜` `粘→沾` `鳜→桂`、规格括号与纯营销前缀剥离，保留 `冻切`/`红烧`/`清炖`/`羊油` 等核心切法烹法词）、`dishes_conflict`（主料/烹法/切法互斥护栏）与 `match_dish_in_restaurant`（Tier 1 规范键 + Tier 2 跨视频高相似度归并 + 同视频互斥锁）；
+  - 新增 `strip_restaurant_prefixes`、`restaurant_core_name` 与 `is_valid_restaurant_alias`，`PostgresStore.find_restaurant_by_name` 升级为同城双向子串+核心名召回，解决 `满恒记` ↔ `牛街清真满恒记` 反向匹配并拦截泛化词与冲突分店；
+  - `PipelineRunner._store_extraction` 接入入库前同店变体对齐与同视频别名去重；`PostgresStore` 新增事务性 `merge_dishes`、`merge_restaurants`、`delete_restaurant` 与 `fix_malformed_geo_fields`。
+- [x] **高德短名老字号 POI 排序与泛化品类后缀防误配 (`src/geocode/amap_client.py`)**：
+  - 统一先 `strip_branch_name` 与简繁归一后再比较品牌主名，区分已知地域/清真前缀与陌生前缀同后缀（如 `祥顺砂锅居` 施加重罚），避免短名老字号被同后缀它店顶替；
+  - 新增通用餐饮品类尾缀剥离校验（拦截仅共享 `羊肉泡馍` 等品类尾缀但核心品牌零重合的误匹配）、`_candidate_rank_score`（细分类别/总店/原生排位决胜分）、`_as_str` 过滤空数组 `[]` 防 `{}` 写入，以及 `search_poi_candidates` 单次 QPS 限流退避重试。
+- [x] **存量实库清洗与可信度重算 (`scripts/cleanup_entities.py`, `scripts/trust_report.py`)**：
+  - 先导出清洗前备份至 `E:\FoodMCP_Backup\food_recommendation_pre_phase3.sql`，随后 `--apply` 清理 2 家早期遗留错标历史样本、合并 14 组同店菜品变体（`糟溜鱼片`/`糟熘鱼片`、`三不沾`/`三不粘`、`砂锅白肉`/`精品砂锅白肉（小份）`、`金牌麻酱糖饼` 4 变体、`羊油/酱油麻豆腐`、`交流/交肉丸子` 等；`冻切苏尼特肥瘦` 与 `苏尼特肥瘦` 等互斥菜未误并），并重核验修正 `东兴楼`（东直门店）与 `砂锅居`（西四店），保留 `同和居`/`北平楼`/`河沿肉饼` 等已核验原分店；
+  - 清洗后全库共 **5 UP 主、17 家餐厅、180 道菜品、248 条评价**，共同评价共享菜由 **47 道提升至 59 道**，原话可核对率 **96.8%（240/248）**；`trust_report --update-db` 更新 5 位 UP 主综合可信度；清洗后快照备份至 `E:\FoodMCP_Backup\food_recommendation_pre_pgvector.sql`。
+- [x] **`pgvector` 单容器后端、增量同步与 MCP 联调 (`docker-compose.yml`, `config/settings.py`, `src/storage/pgvector_store.py`, `src/storage/vector_store.py`, `src/mcp_server/server.py`, `scripts/sync_vectors.py`)**：
+  - `docker-compose.yml` 的 `postgres` 服务升级为 `pgvector/pgvector:pg15`（沿用 `pg_data` 卷与 `mem_limit: 512m`，`REINDEX DATABASE` 后启用 `vector 0.8.7`）；
+  - 新增 `VectorSettings`（`VECTOR_BACKEND=pgvector|milvus`）、零新增依赖的 `PgVectorStore`（自动建 `review_embeddings` 表与 `HNSW vector_cosine_ops` 索引）及 `create_vector_store()` 工厂；
+  - 新增 `scripts/sync_vectors.py` 并将全部 **248 条**评价经 `text-embedding-3-small` 向量化写入 `review_embeddings`，二次运行验证 0 待同步幂等跳过，3 组自然语言正向/避雷检索实测精准命中；
+  - 修复 `src/mcp_server/server.py`：`startup()` 拆分为三库独立容错初始化（单容器模式下 Neo4j 离线不再阻断 `PgVectorStore` 初始化），`run()` 在 Windows 下切换 `WindowsSelectorEventLoopPolicy` 修复 `psycopg3` 异步连接报错，并跑通单容器 `_search_dish` 与 `_get_restaurant_review` 实测。
+- [x] **测试与质量验证 (`tests/test_entity_normalize.py`, `tests/test_pgvector_store.py`, `tests/test_amap.py`)**：全套 `pytest tests/ -m "not integration" -q` 达 **134 passed**，`scripts.run_eval --mock` 全指标 100.0%。
 
 ### 2026-12-06 — `--pg-only` 模式、真实三库探针通过与 5 UP 主北京实测闭环
 

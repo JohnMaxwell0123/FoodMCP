@@ -1,7 +1,7 @@
 services:
   # ---------------- PostgreSQL ----------------
   postgres:
-    image: postgres:15-alpine
+    image: pgvector/pgvector:pg15
     container_name: food_postgres
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-food_recommendation}
