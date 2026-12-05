@@ -66,3 +66,6 @@ select = ["E", "F", "I", "N", "W", "UP"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = [
+    "integration: 需要本地 Docker 三库（PG/Neo4j/Milvus）的真实集成测试",
+]

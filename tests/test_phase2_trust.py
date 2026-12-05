@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from scripts.trust_report import build_report, render_report
+from src.collector.audio_downloader import _select_audio_url
 from src.eval.evaluator import ExtractionEvaluator
 from src.evidence.consensus import classify_dish, summarize_dishes
 from src.evidence.credibility import (
@@ -17,6 +18,7 @@ from src.evidence.credibility import (
     leave_one_out_for_up,
 )
 from src.evidence.cuisine import normalize_cuisine
+from src.evidence.feedback import summarize_personal_alignment
 from src.evidence.quotes import check_dish_attribution, locate_quote
 from src.evidence.sponsorship import detect_sponsorship
 from src.extractor.schema_validator import SchemaValidator
@@ -643,13 +645,128 @@ class TestPhase22GateAndCredibility:
 
         captured = {}
 
-        async def fake_run(up_mids, city, limit, skip_store, resume, max_retries):
+        async def fake_run(
+            up_mids, city, limit, skip_store, resume, max_retries, whisper_fallback=False
+        ):
             captured["up_mids"] = up_mids
+            captured["whisper_fallback"] = whisper_fallback
 
         with patch("scripts.run_pipeline._run", side_effect=fake_run):
             res = CliRunner().invoke(
                 pipeline_main,
-                ["--up-mid", "111", "--up-mid", "222", "--skip-store"],
+                ["--up-mid", "111", "--up-mid", "222", "--skip-store", "--whisper-fallback"],
             )
         assert res.exit_code == 0
         assert captured["up_mids"] == (111, 222)
+        assert captured["whisper_fallback"] is True
+
+
+class TestPhase23GuardsAndWhisperFallback:
+    """Phase 2.3：餐后反馈防护、个人口味对齐与 Whisper 无字幕兜底"""
+
+    @pytest.mark.asyncio
+    async def test_feedback_guards_auth_reporter_rate_limit_and_note_truncation(self, monkeypatch):
+        from unittest.mock import patch
+        from src.mcp_server import server as mcp_server
+
+        mcp_server.feedback_rate_limiter.reset()
+        monkeypatch.setenv("MCP_FEEDBACK_TOKEN", "secret-token")
+        monkeypatch.setenv("MCP_FEEDBACK_REQUIRE_REPORTER_ID", "true")
+        monkeypatch.setenv("MCP_FEEDBACK_MAX_PER_HOUR", "1")
+
+        bad_token = await mcp_server._report_dining_outcome({
+            "outcome": "liked", "review_ids": ["rv-1"], "reporter_id": "u1", "auth_token": "wrong",
+        })
+        assert "鉴权失败" in bad_token["error"]
+
+        missing_reporter = await mcp_server._report_dining_outcome({
+            "outcome": "liked", "review_ids": ["rv-1"], "auth_token": "secret-token",
+        })
+        assert "reporter_id" in missing_reporter["error"]
+
+        claim = {
+            "id": "rv-1", "up_master_id": "up-1", "up_name": "老饕甲", "sentiment": "推荐",
+            "dish_name": "红烧肉", "restaurant_name": "测试馆", "restaurant_city": "北京",
+            "restaurant_cuisine": "苏菜",
+        }
+        with patch.object(mcp_server.pg, "get_reviews_by_ids", new_callable=AsyncMock, return_value=[claim]), \
+             patch.object(mcp_server.pg, "insert_dining_outcomes", new_callable=AsyncMock) as mock_insert, \
+             patch.object(mcp_server.pg, "get_feedback_rows", new_callable=AsyncMock, return_value=[]):
+            first = await mcp_server._report_dining_outcome({
+                "outcome": "liked",
+                "review_ids": ["rv-1"],
+                "reporter_id": "diner-1",
+                "auth_token": "secret-token",
+                "note": "好吃" * 300,
+            })
+            assert first["recorded"] == 1
+            assert len(mock_insert.call_args.args[0][0].note) == 500
+
+            limited = await mcp_server._report_dining_outcome({
+                "outcome": "liked",
+                "review_ids": ["rv-1"],
+                "reporter_id": "diner-1",
+                "auth_token": "secret-token",
+            })
+            assert "频繁" in limited["error"]
+
+        mcp_server.feedback_rate_limiter.reset()
+
+    def test_summarize_personal_alignment_filters_reporter(self):
+        rows = [
+            {"reporter_id": "me", "up_master_id": "u1", "up_name": "甲",
+             "cuisine": "淮扬菜", "up_verdict": "推荐", "diner_verdict": "推荐"},
+            {"reporter_id": "other", "up_master_id": "u1", "up_name": "甲",
+             "cuisine": "淮扬菜", "up_verdict": "推荐", "diner_verdict": "踩雷"},
+        ]
+        res = summarize_personal_alignment(rows, "me", min_reports=2)
+        assert len(res) == 1
+        assert res[0]["reports"] == 1
+        assert res[0]["agreement_rate"] == "100.0%"
+        assert res[0]["by_cuisine"][0]["cuisine"] == "苏菜"
+
+    def test_select_audio_url_picks_lowest_bandwidth(self):
+        play_info = {
+            "dash": {
+                "audio": [
+                    {"bandwidth": 320000, "baseUrl": "https://cdn/high.m4a"},
+                    {"bandwidth": 64000, "baseUrl": "https://cdn/low.m4a"},
+                ]
+            }
+        }
+        assert _select_audio_url(play_info) == "https://cdn/low.m4a"
+        assert _select_audio_url({"durl": [{"url": "https://cdn/fallback.mp4"}]}) == "https://cdn/fallback.mp4"
+
+    @pytest.mark.asyncio
+    async def test_pipeline_whisper_fallback_recovers_no_subtitle_video(self):
+        from unittest.mock import patch
+
+        runner = PipelineRunner()
+        video = VideoInfo(bvid="BV_WHISPER", title="北京探店烤鸭", up_mid="100", up_name="老饕")
+        runner.bilibili.get_up_videos = AsyncMock(return_value=[video])
+        runner.video_filter.filter_videos = MagicMock(return_value=[video])
+        runner.pg.get_completed_bvids = AsyncMock(return_value=set())
+        runner.pg.upsert_pipeline_task = AsyncMock()
+        runner.subtitle_extractor.extract = AsyncMock(
+            return_value=TranscriptResult(video_bvid="BV_WHISPER", source="none", full_text="")
+        )
+        whisper_transcript = TranscriptResult(
+            video_bvid="BV_WHISPER",
+            source="whisper",
+            segments=[SubtitleSegment(start=5.0, end=9.0, text="北京烤鸭外皮酥脆非常推荐")],
+            full_text="北京烤鸭外皮酥脆非常推荐",
+        )
+        runner._transcribe_with_whisper = AsyncMock(return_value=whisper_transcript)
+        runner.llm.extract_from_transcript = AsyncMock(
+            return_value=ExtractionResult(restaurants=[], confidence=0.9)
+        )
+
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            tasks = await runner.run(
+                up_mid=100, skip_store=False, resume=True, enable_whisper_fallback=True,
+            )
+
+        assert len(tasks) == 1
+        assert tasks[0].status.value == "STORED"
+        assert tasks[0].transcript_source == "whisper"
+        runner._transcribe_with_whisper.assert_called_once_with("BV_WHISPER")

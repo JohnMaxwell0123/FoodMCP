@@ -53,6 +53,7 @@ def setup_logging() -> None:
 @click.option("--skip-store", is_flag=True, help="跳过数据库存储（调试模式）")
 @click.option("--resume/--no-resume", default=True, help="是否启用断点续传跳过已完成视频（默认启用）")
 @click.option("--max-retries", default=3, type=int, help="单视频最大重试次数")
+@click.option("--whisper-fallback", is_flag=True, help="无字幕视频启用音频下载 + Whisper 转写兜底")
 @click.option("--status", is_flag=True, help="仅查询指定 UP主的历史任务处理状态统计")
 def main(
     up_mid: tuple[int, ...],
@@ -61,6 +62,7 @@ def main(
     skip_store: bool,
     resume: bool,
     max_retries: int,
+    whisper_fallback: bool,
     status: bool,
 ) -> None:
     """B站探店视频数据 Pipeline"""
@@ -79,9 +81,10 @@ def main(
     logger.info(f"  跳过存储: {skip_store}")
     logger.info(f"  断点续传: {resume}")
     logger.info(f"  最大重试: {max_retries}")
+    logger.info(f"  Whisper 兜底: {whisper_fallback}")
     logger.info("=" * 60)
 
-    asyncio.run(_run(up_mid, city, limit, skip_store, resume, max_retries))
+    asyncio.run(_run(up_mid, city, limit, skip_store, resume, max_retries, whisper_fallback))
 
 
 async def _show_status(up_mids: tuple[int, ...], limit: int) -> None:
@@ -124,6 +127,7 @@ async def _run(
     skip_store: bool,
     resume: bool,
     max_retries: int,
+    whisper_fallback: bool = False,
 ) -> None:
     """异步运行 Pipeline"""
     from src.models.entities import TaskStatus
@@ -144,6 +148,7 @@ async def _run(
                 skip_store=skip_store,
                 resume=resume,
                 max_retries=max_retries,
+                enable_whisper_fallback=whisper_fallback,
             )
             all_tasks.extend(tasks)
             if idx + 1 < len(up_mids):

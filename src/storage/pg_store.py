@@ -698,22 +698,32 @@ class PostgresStore:
             )
             return await cur.fetchall()
 
-    async def get_feedback_rows(self, up_master_ids: list[str] | None = None) -> list[dict]:
-        """餐后反馈与被验证的 UP 主说法联表，供计算一致率与北极星"""
+    async def get_feedback_rows(
+        self,
+        up_master_ids: list[str] | None = None,
+        reporter_id: str | None = None,
+    ) -> list[dict]:
+        """餐后反馈与被验证的 UP 主说法联表，供计算一致率、北极星与个人口味对齐"""
         sql = """
-            SELECT o.report_id, o.diner_verdict, r.sentiment AS up_verdict,
+            SELECT o.report_id, o.reporter_id, o.diner_verdict, r.sentiment AS up_verdict,
                    r.up_master_id, u.name AS up_name, rest.cuisine_type AS cuisine
             FROM dining_outcomes o
             JOIN reviews r ON o.review_id = r.id
             JOIN up_masters u ON r.up_master_id = u.id
             JOIN restaurants rest ON r.restaurant_id = rest.id
         """
-        params: tuple = ()
+        conditions: list[str] = []
+        params: list[Any] = []
         if up_master_ids:
-            sql += " WHERE r.up_master_id = ANY(%s)"
-            params = (list(up_master_ids),)
+            conditions.append("r.up_master_id = ANY(%s)")
+            params.append(list(up_master_ids))
+        if reporter_id:
+            conditions.append("o.reporter_id = %s")
+            params.append(reporter_id)
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
         async with self._conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(sql, params)
+            await cur.execute(sql, tuple(params))
             return await cur.fetchall()
 
     # =========================================================

@@ -2,12 +2,26 @@
 
 > **项目名称：** B站探店视频深度解析与 Agent MCP 服务
 > **最后更新：** 2026-12-05
-> **当前阶段：** Phase 2.2 — 线上归属闸门、第②层可信度合成与 7 支真实字幕扩量评测（已完成）→ Phase 2.3 Docker 三库真跑与真实反馈积累
-> **整体进度：** MVP 全链路打通；三库幂等写入、按餐厅推断城市、同城分店消歧、线上原话归属闸门、商单识别、菜系归一化、留一法同行一致率与第②层合成可信度已全面上线
+> **当前阶段：** Phase 2.3 — 反馈防护与个人口味对齐、Whisper 兜底链路、端到端集成测试与 CI（已完成）→ Docker 三库扩量联调与真实反馈积累
+> **整体进度：** MVP 与 Phase 2 全部工程与可信基建已落地（三库幂等写入、城市与分店消歧、线上归属闸门、商单识别、菜系归一化、留一法与可信度合成、反馈防护与个人口味对齐、Whisper 无字幕兜底、状态化 E2E 集成测试与 GitHub Actions CI）
 
 ---
 
 ## 🏗️ 已完成的工作
+
+### 2026-12-05 — Phase 2.3：反馈防护与个人口味对齐、Whisper 兜底、端到端集成测试与 CI
+
+**完成内容：** 补齐远程化前的写入防护与个人口味匹配、补全 CC > AI > Whisper 无字幕兜底闭环、建设有状态端到端集成测试与真实三库探针，并配置 GitHub Actions CI。全套自动化测试 **108/108 通过**（1 个需 Docker 环境的真实三库集成探针在未设置 `FOODMCP_RUN_INTEGRATION=1` 时自动跳过）。
+- [x] **餐后反馈安全防护与个人口味对齐 (`src/evidence/feedback.py`, `src/storage/pg_store.py`, `src/mcp_server/server.py`)**：
+  - `report_dining_outcome` 支持可选 `MCP_FEEDBACK_TOKEN` 鉴权、`MCP_FEEDBACK_REQUIRE_REPORTER_ID` 强制匿名标识、`MCP_FEEDBACK_MAX_PER_HOUR` 滑动窗口限流（`FeedbackRateLimiter`）以及 `note` 500 字符截断；
+  - `summarize_personal_alignment` 按指定 `reporter_id` 拆分该食客与 UP 主在各菜系上的口味一致率；`get_up_taste_profile` 支持传入可选 `reporter_id` 返回 `personal_alignment`（保持 MCP 工具总数为 6 个）。
+- [x] **Whisper 无字幕兜底链路 (`src/collector/audio_downloader.py`, `src/pipeline/runner.py`, `scripts/run_pipeline.py`)**：
+  - 新增 `BilibiliAudioDownloader`，从 B 站提取最低带宽纯音频流缓存至 `data/videos/{bvid}.m4a`；
+  - `PipelineRunner.run` 与 `run_pipeline.py` 新增 `--whisper-fallback` 开关，无字幕视频在开启后自动下载音频并调用 `WhisperTranscriber` 转写。
+- [x] **端到端集成测试与 CI (`.github/workflows/ci.yml`, `tests/test_integration_e2e.py`)**：
+  - 新增有状态内存三库全链路 E2E 测试，覆盖幂等重跑、商单剔除、跨城/分店消歧、MCP 工具联动、`personal_alignment` 与 `trust_report`；
+  - 新增 `@pytest.mark.integration` 真实三库连通性与建表探针；配置 GitHub Actions CI 在每次推送 `main` 与 PR 时自动运行 `-m "not integration"` 测试集及 `scripts.run_eval --mock`。
+- [x] 同步更新 `.env.example`、`PORTFOLIO.md`、`README.md`、`SUMMARY.md` 与 `PROGRESS.md`；全套测试 **108 passed, 1 skipped**。
 
 ### 2026-12-05 — Phase 2.2：线上归属闸门、第②层可信度合成与 7 支真实字幕评测
 
@@ -399,11 +413,10 @@ foodrecomandation/
 - [x] 实现 Pipeline 任务持久化与断点续传机制 (--resume) — *已完成（09-09）*
 
 ### 🟢 低优先级（Phase 2）
-- [ ] 编写集成测试
-- [x] 添加 Docker Compose 配置文件
+- [x] **编写集成测试** — *已完成（`tests/test_integration_e2e.py` 有状态全链路 E2E + `@pytest.mark.integration` 真实三库探针）*
 - [ ] 实现 Airflow/Celery 定时任务
 - [x] 扩展 MCP Tool（compare_restaurants, get_up_taste_profile 等） — *已完成（09-09）*
-- [ ] 补齐 B 站视频音频流下载器与 Whisper 转写闭环
+- [x] **补齐 B 站视频音频流下载器与 Whisper 转写闭环** — *已完成（12-05，通过 `--whisper-fallback` 开启）*
 
 ---
 
@@ -427,8 +440,8 @@ foodrecomandation/
 - ~~**已解决**：同城同名分店去重 — 新增分店后缀解析与 `branches_conflict` 过滤，模糊匹配不再合并不同分店~~
 - ~~**已解决**：保真度只核验"有没有说过"不核验菜品归属 — 新增 `check_dish_attribution` 与评测指标 `dish_attribution_rate`（待进一步接入 Pipeline 入库标记）~~
 - ~~**已解决**：黄金集仅含合成样本 — 已在本地基于 4 份真实 AI 字幕运行首轮 `deepseek-chat` 评测（Macro-F1 90.30%、踩雷误报推荐率 0.00%、归属率 100.00%）；待扩充更多 UP 主与含蓄差评样本~~
-- **Whisper 兜底未接入**：无字幕视频直接标记 FAILED
-- **餐后反馈没有鉴权**：本地 stdio 部署下任何调用方都能写入；不传 `reporter_id` 时同一用户的重复反馈会重复计数。开放为远程服务前需要调用方身份与限流
+- ~~**已解决**：Whisper 兜底未接入 — 已新增 `BilibiliAudioDownloader` 并通过 `--whisper-fallback` 接入 Pipeline~~
+- ~~**已解决**：餐后反馈没有鉴权 — 已补充 `MCP_FEEDBACK_TOKEN`、`MCP_FEEDBACK_REQUIRE_REPORTER_ID` 与 `MCP_FEEDBACK_MAX_PER_HOUR` 滑动窗口限流（默认宽松兼容本地 stdio）~~
 - **注意**：高频请求（连续多个 UP 主无间隔）仍可能触发 412，需保持 ≥2s 请求间隔
 - **注意**：部分 UP 主视频列表可能返回空（隐私设置或 API 限制），需要在 Pipeline 中做容错处理
 - `neo4j_store.py` 中的 MERGE 关系查询在大数据量下可能需要优化索引

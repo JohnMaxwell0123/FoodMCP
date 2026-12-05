@@ -16,8 +16,11 @@ MCP Server 入口
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict, deque
+import hmac
 import json
 import os
+import time
 import uuid
 from typing import Any
 
@@ -32,6 +35,7 @@ from src.evidence.cuisine import normalize_cuisine
 from src.evidence.feedback import (
     OUTCOME_TO_VERDICT,
     diner_feedback_counts,
+    summarize_personal_alignment,
     summarize_up_feedback,
 )
 from src.evidence.quotes import format_timestamp, normalize, video_url
@@ -64,6 +68,34 @@ CITATION_RULE = (
     "只转述原话，不要据此下结论。"
     "若 is_sponsored 为 true，该评价来自商业合作/推广视频，未计入共识，向用户转述时须如实披露。"
 )
+
+MAX_FEEDBACK_NOTE_CHARS = 500
+
+
+class FeedbackRateLimiter:
+    """按反馈者标识限制餐后反馈写入频率的滑动窗口限流器（3600 秒窗口）"""
+
+    def __init__(self) -> None:
+        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+
+    def allow(self, key: str, max_per_hour: int, now: float | None = None) -> bool:
+        if max_per_hour <= 0:
+            return True
+        ts = time.monotonic() if now is None else now
+        cutoff = ts - 3600.0
+        bucket = self._buckets[key]
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= max_per_hour:
+            return False
+        bucket.append(ts)
+        return True
+
+    def reset(self) -> None:
+        self._buckets.clear()
+
+
+feedback_rate_limiter = FeedbackRateLimiter()
 
 
 # ============================================================
@@ -143,6 +175,10 @@ async def list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "up_name": {"type": "string", "description": "B站美食UP主名称（如：特厨隋卞、盗月社食遇记）"},
+                    "reporter_id": {
+                        "type": "string",
+                        "description": "可选的食客匿名标识；传入时附带该 UP 主与你个人的口味一致率",
+                    },
                 },
                 "required": ["up_name"],
             },
@@ -206,6 +242,10 @@ async def list_tools() -> list[Tool]:
                         "description": (
                             "可选的匿名标识；同一标识对同一条评价的重复反馈只保留最新一次"
                         ),
+                    },
+                    "auth_token": {
+                        "type": "string",
+                        "description": "服务端开启写回鉴权（MCP_FEEDBACK_TOKEN）时所需的访问令牌",
                     },
                 },
                 "required": ["outcome"],
@@ -533,6 +573,7 @@ async def _compare_restaurants(args: dict) -> dict:
 async def _get_up_taste_profile(args: dict) -> dict:
     """获取 UP主口味画像"""
     up_name = args["up_name"].strip()
+    reporter_id = str(args.get("reporter_id") or "").strip()
     up = await pg.find_up_master_by_name(up_name)
     if not up:
         return {"error": f"未找到 UP 主: '{up_name}'", "suggestion": "请确认UP主名称是否准确"}
@@ -647,7 +688,7 @@ async def _get_up_taste_profile(args: dict) -> dict:
     except Exception:
         pass
 
-    return {
+    profile_result: dict[str, Any] = {
         "up_master": {
             "name": up["name"],
             "bilibili_uid": up["bilibili_uid"],
@@ -686,6 +727,26 @@ async def _get_up_taste_profile(args: dict) -> dict:
         },
         **graph_extra,
     }
+    if reporter_id:
+        personal_rows = feedback_rows
+        try:
+            raw_personal = await pg.get_feedback_rows([up["id"]], reporter_id=reporter_id)
+            if isinstance(raw_personal, list):
+                personal_rows = raw_personal
+        except Exception as e:
+            logger.warning(f"读取个人餐后反馈失败: {e}")
+        personal = summarize_personal_alignment(personal_rows, reporter_id)
+        profile_result["personal_alignment"] = (
+            personal[0]
+            if personal
+            else {
+                "reports": 0,
+                "agreement_rate": "N/A",
+                "by_cuisine": [],
+                "note": "你还没有针对这位UP主的餐后反馈",
+            }
+        )
+    return profile_result
 
 
 def _pick_quote(recommended: list[dict[str, Any]], max_chars: int = 60) -> dict[str, str] | None:
@@ -886,6 +947,26 @@ async def _report_dining_outcome(args: dict) -> dict:
     一顿饭可能同时验证多位 UP 主的说法：每条说法各记一行，共享同一个 report_id，
     这样既能按 UP 主算一致率，又能按"一顿饭"算北极星。
     """
+    expected_token = os.getenv("MCP_FEEDBACK_TOKEN", "").strip()
+    if expected_token:
+        provided_token = str(args.get("auth_token") or "")
+        if not hmac.compare_digest(provided_token, expected_token):
+            return {"error": "餐后反馈写入鉴权失败：auth_token 无效"}
+
+    reporter_id = str(args.get("reporter_id") or "").strip()
+    if os.getenv("MCP_FEEDBACK_REQUIRE_REPORTER_ID", "").lower() in ("1", "true", "yes"):
+        if not reporter_id:
+            return {"error": "当前服务端要求提供匿名 reporter_id"}
+
+    try:
+        max_per_hour = int(os.getenv("MCP_FEEDBACK_MAX_PER_HOUR", "60") or 0)
+    except ValueError:
+        max_per_hour = 60
+    if max_per_hour > 0 and not feedback_rate_limiter.allow(
+        reporter_id or "_anonymous_", max_per_hour
+    ):
+        return {"error": "反馈提交过于频繁，请稍后再试"}
+
     outcome = args.get("outcome", "")
     if outcome not in OUTCOME_TO_VERDICT:
         return {"error": f"outcome 必须是 {', '.join(OUTCOME_TO_VERDICT)} 之一"}
@@ -905,14 +986,15 @@ async def _report_dining_outcome(args: dict) -> dict:
     if not claims:
         return {"error": "这些 review_id 都不在知识库中", "unknown_review_ids": review_ids}
 
+    note_text = str(args.get("note") or "").strip()[:MAX_FEEDBACK_NOTE_CHARS]
     report_id = str(uuid.uuid4())
     await pg.insert_dining_outcomes([
         DiningOutcome(
             report_id=report_id,
             review_id=claim["id"],
             diner_verdict=diner_verdict,
-            note=str(args.get("note") or "").strip(),
-            reporter_id=str(args.get("reporter_id") or "").strip(),
+            note=note_text,
+            reporter_id=reporter_id,
         )
         for claim in claims
     ])

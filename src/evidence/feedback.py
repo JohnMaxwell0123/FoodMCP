@@ -72,6 +72,19 @@ def summarize_up_feedback(
     return summaries
 
 
+def summarize_personal_alignment(
+    rows: list[dict[str, Any]],
+    reporter_id: str,
+    min_reports: int = 3,
+) -> list[dict[str, Any]]:
+    """按指定食客（reporter_id）汇总每位 UP 主与其个人的口味一致率（按菜系拆分）"""
+    rid = (reporter_id or "").strip()
+    if not rid:
+        return []
+    personal_rows = [r for r in rows if str(r.get("reporter_id") or "") == rid]
+    return summarize_up_feedback(personal_rows, min_reports=min_reports)
+
+
 def north_star(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """
     北极星：照推荐去吃之后没有踩雷的比例

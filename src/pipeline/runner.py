@@ -48,6 +48,27 @@ class PipelineRunner:
         self.neo4j = Neo4jStore()
         self.vector = VectorStore()
         self.amap = AmapClient()
+        self._audio_downloader = None
+        self._whisper = None
+
+    async def _transcribe_with_whisper(self, bvid: str) -> TranscriptResult | None:
+        """无字幕视频兜底：下载音频流并用 Whisper 转写"""
+        if self._audio_downloader is None:
+            from src.collector.audio_downloader import BilibiliAudioDownloader
+
+            self._audio_downloader = BilibiliAudioDownloader()
+        if self._whisper is None:
+            from src.transcriber.whisper_transcriber import WhisperTranscriber
+
+            self._whisper = WhisperTranscriber()
+
+        audio_path = await self._audio_downloader.download_audio(bvid)
+        if not audio_path:
+            return None
+        transcript = await asyncio.to_thread(self._whisper.transcribe_for_video, bvid, audio_path)
+        if not transcript.full_text and not transcript.segments:
+            return None
+        return transcript
 
     async def init_stores(self) -> None:
         """初始化所有存储后端"""
@@ -73,6 +94,7 @@ class PipelineRunner:
         skip_store: bool = False,
         resume: bool = True,
         max_retries: int = 3,
+        enable_whisper_fallback: bool = False,
     ) -> list[PipelineTask]:
         """
         运行完整 Pipeline
@@ -151,6 +173,15 @@ class PipelineRunner:
                     transcript = await self.subtitle_extractor.extract(video.bvid)
                     task.transcript = transcript
                     task.transcript_source = transcript.source or ""
+
+                    if not transcript.full_text and not transcript.segments:
+                        if enable_whisper_fallback:
+                            logger.info(f"视频 {video.bvid} 无可用字幕，启用 Whisper 兜底转写...")
+                            whisper_res = await self._transcribe_with_whisper(video.bvid)
+                            if whisper_res:
+                                transcript = whisper_res
+                                task.transcript = transcript
+                                task.transcript_source = transcript.source or "whisper"
 
                     if not transcript.full_text and not transcript.segments:
                         logger.warning(f"视频 {video.bvid} 无可用字幕，跳过")

@@ -11,6 +11,7 @@ from src.evidence.feedback import (
     OUTCOME_TO_VERDICT,
     diner_feedback_counts,
     north_star,
+    summarize_personal_alignment,
     summarize_up_feedback,
 )
 from src.evidence.quotes import (
@@ -42,6 +43,7 @@ __all__ = [
     "north_star",
     "published_date",
     "summarize_dishes",
+    "summarize_personal_alignment",
     "summarize_up_feedback",
     "video_url",
 ]
