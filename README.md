@@ -218,15 +218,19 @@ python -m venv .venv
 pip install -e ".[dev]"
 ```
 
-### 6.3 步骤 2: 一键启动三库环境 (Docker Compose)
+### 6.3 步骤 2: 按需启停数据库环境 (Docker Compose)
+
+所有数据库容器默认配置 `restart: "no"` 与内存上限（不会随 Docker Desktop 自动启动占用内存），用完即可停止释放内存且保留数据卷：
 
 ```bash
-docker compose up -d
+docker compose up -d          # 启动全部三库（首次需拉取 Neo4j / Milvus 镜像）
+docker compose up -d postgres # 仅做结构化查询、回填或可信度报告时，可只启 PostgreSQL
+docker compose stop           # 用完立即停止容器释放内存（保留数据卷）
 ```
 启动成功后将包含：
-- **PostgreSQL 15**：端口 `5433`
-- **Neo4j 5**：端口 `7474` (Web 管理台) / `7687` (Bolt)
-- **Milvus 2.4**：端口 `19530`
+- **PostgreSQL 15**：端口 `5433`（内存上限 `512m`）
+- **Neo4j 5**：端口 `7474` (Web 管理台) / `7687` (Bolt，内存上限 `1g`)
+- **Milvus 2.4**：端口 `19530`（含 etcd / `milvusdb/minio`，均已设内存上限）
 
 ### 6.4 步骤 3: 环境变量配置
 

@@ -9,6 +9,19 @@
 
 ## 🏗️ 已完成的工作
 
+### 2026-12-05 — Docker 资源与自启治理 + 真实 PostgreSQL 15 联调验证
+
+**完成内容：** 针对数据库容器开机自启占内存及上游 `minio/minio` 镜像下架问题，完成 `docker-compose.yml` 治理并在真实 PostgreSQL 15 容器上跑通全部 Phase 2 迁移与脚本，验证后已 `docker compose stop` 释放全部容器内存。
+- [x] **Docker 资源与防自启治理 (`docker-compose.yml`)**：
+  - 全部 5 个服务统一设为 `restart: "no"`，并配置内存上限（`postgres: 512m`、`neo4j: 1g` 含堆/页缓存约束、`etcd: 512m`、`minio: 512m`、`milvus-standalone: 1536m`），密码改从 `.env` 注入；
+  - 将已从 Docker Hub 下架的 `minio/minio:RELEASE.2023-03-20T20-16-18Z` 替换为 Milvus 官方维护镜像 `milvusdb/minio:RELEASE.2024-12-18T13-15-44Z`（健康检查 `mc ready local`）；
+  - 对本机已有 `food_postgres` 执行 `docker update --restart=no`，联调后通过 `docker compose stop` 清零运行中容器并保留 `pg_data` 数据卷。
+- [x] **真实 PostgreSQL 15 增量迁移与脚本实测**：
+  - `init_tables()` 成功对已有库完成增量迁移（`is_sponsored`、`sponsorship_signal`、`dining_outcomes` 等），`get_verification_stats()`、`get_shared_dish_reviews()`、`list_up_master_review_counts()`、`find_restaurant_by_name` 跨城隔离查询均正常执行；
+  - `python -m scripts.backfill_evidence` 回填已有 11 条评价，原话可核对 `11/11`（**100.0%**）；
+  - `python -m scripts.trust_report --update-db` 正常运行并更新 1 位 UP 主的 `credibility_score`。
+- **尚未完成的联调项**：本次在拉取 `neo4j:5-community` 与 `milvusdb/milvus` 时因当前网络访问 Docker Hub 出现 TLS 握手超时，三库真实连通探针（`test_real_three_stores_roundtrip`）待网络拉通相应镜像后再行执行。
+
 ### 2026-12-05 — Phase 2.3：反馈防护与个人口味对齐、Whisper 兜底、端到端集成测试与 CI
 
 **完成内容：** 补齐远程化前的写入防护与个人口味匹配、补全 CC > AI > Whisper 无字幕兜底闭环、建设有状态端到端集成测试与真实三库探针，并配置 GitHub Actions CI。全套自动化测试 **108/108 通过**（1 个需 Docker 环境的真实三库集成探针在未设置 `FOODMCP_RUN_INTEGRATION=1` 时自动跳过）。
