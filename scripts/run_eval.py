@@ -147,6 +147,7 @@ def _render_console_report(report: EvalReport) -> None:
     summary_table.add_row("情感分类 Macro-F1", f"{report.sentiment_macro_f1 * 100:.1f}%", "推荐/一般/踩雷三分类平衡表现")
     summary_table.add_row("踩雷误报为推荐率", f"{report.false_recommendation_rate * 100:.2f}%", "高危事故率（越低越好）")
     summary_table.add_row("原话保真率 (Faithfulness)", f"{report.faithfulness_rate * 100:.1f}%", "UP主评价真实存在于原文的比例")
+    summary_table.add_row("菜品-原话归属率 (Attribution)", f"{report.dish_attribution_rate * 100:.1f}%", "原话在上下文中确实指向对应菜品的比例")
     summary_table.add_row("大模型幻觉率", f"{report.hallucination_rate * 100:.1f}%", "LLM 凭空脑补原话的比例")
 
     console.print(summary_table)

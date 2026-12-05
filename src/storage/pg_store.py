@@ -16,7 +16,12 @@ from psycopg import AsyncConnection
 from psycopg.rows import dict_row
 
 from config.settings import settings
-from src.geocode.amap_client import normalize_city
+from src.geocode.amap_client import (
+    branches_conflict,
+    extract_branch_name,
+    normalize_city,
+    strip_branch_name,
+)
 from src.models.entities import (
     DiningOutcome, Dish, PipelineTask, Restaurant, Review, TaskStatus, UPMaster,
 )
@@ -274,9 +279,27 @@ class PostgresStore:
             )
 
     async def find_restaurant_by_name(self, name: str, city: str = "") -> dict | None:
-        """按名称查找餐厅（已知城市时严格同城消歧，不跨城误合并）"""
+        """按名称查找餐厅（已知城市时严格同城消歧，且不把明确不同的分店误合并）"""
         clean_name = name.strip()
+        base_name = strip_branch_name(clean_name)
+        target_branch = extract_branch_name(clean_name)
         norm_city = normalize_city(city)
+
+        def _pick_non_conflicting(rows: Any) -> dict | None:
+            if not isinstance(rows, (list, tuple)):
+                return None
+            candidates = [
+                r for r in rows
+                if isinstance(r, dict) and not branches_conflict(clean_name, str(r.get("name", "")))
+            ]
+            if not candidates:
+                return None
+            if target_branch:
+                for r in candidates:
+                    if extract_branch_name(str(r.get("name", ""))) == target_branch:
+                        return r
+            return candidates[0]
+
         async with self._conn.cursor(row_factory=dict_row) as cur:
             if norm_city and norm_city != "未知":
                 # 1. 同城精确匹配
@@ -297,12 +320,12 @@ class PostgresStore:
                 if row:
                     return row
 
-                # 3. 同城模糊匹配（不降级到跨城，避免连锁/同名异店误合并）
+                # 3. 同城模糊匹配（按品牌主名召回并过滤不同分店；不降级到跨城）
                 await cur.execute(
-                    "SELECT * FROM restaurants WHERE name ILIKE %s AND city IN (%s, %s) LIMIT 1",
-                    (f"%{clean_name}%", norm_city, f"{norm_city}市"),
+                    "SELECT * FROM restaurants WHERE name ILIKE %s AND city IN (%s, %s) LIMIT 10",
+                    (f"%{base_name}%", norm_city, f"{norm_city}市"),
                 )
-                return await cur.fetchone()
+                return _pick_non_conflicting(await cur.fetchall())
 
             # 未指定城市时才做全局匹配
             await cur.execute(
@@ -314,10 +337,10 @@ class PostgresStore:
                 return row
 
             await cur.execute(
-                "SELECT * FROM restaurants WHERE name ILIKE %s LIMIT 1",
-                (f"%{clean_name}%",),
+                "SELECT * FROM restaurants WHERE name ILIKE %s LIMIT 10",
+                (f"%{base_name}%",),
             )
-            return await cur.fetchone()
+            return _pick_non_conflicting(await cur.fetchall())
 
     async def list_restaurants(self, city: str = "", limit: int = 50) -> list[dict]:
         """列出餐厅（"北京"与高德返回的"北京市"视为同一城市）"""

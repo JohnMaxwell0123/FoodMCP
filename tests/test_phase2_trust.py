@@ -9,12 +9,20 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from scripts.trust_report import build_report, render_report
+from src.eval.evaluator import ExtractionEvaluator
 from src.evidence.consensus import classify_dish, summarize_dishes
 from src.evidence.credibility import leave_one_out_agreement, leave_one_out_for_up
 from src.evidence.cuisine import normalize_cuisine
+from src.evidence.quotes import check_dish_attribution
 from src.evidence.sponsorship import detect_sponsorship
 from src.extractor.schema_validator import SchemaValidator
-from src.geocode.amap_client import GeoResult, infer_city
+from src.geocode.amap_client import (
+    GeoResult,
+    branches_conflict,
+    extract_branch_name,
+    infer_city,
+    strip_branch_name,
+)
 from src.models.entities import (
     ExtractedDish,
     ExtractedRestaurant,
@@ -349,3 +357,93 @@ async def test_trust_report_renders_peer_agreement_and_sponsored_count():
     assert "商业合作/推广声明 2 条" in text
     assert "UP 主留一法同行一致率" in text
     assert "苏菜: 100.0%" in text
+
+
+class TestBranchDisambiguation:
+    """同城同名分店消歧"""
+
+    def test_extract_strip_and_conflict(self):
+        assert extract_branch_name("四季民福(故宫店)") == "故宫店"
+        assert extract_branch_name("四季民福（王府井分店）") == "王府井店"
+        assert extract_branch_name("海底捞 国贸店") == "国贸店"
+        assert extract_branch_name("全聚德-前门店") == "前门店"
+        assert extract_branch_name("四季民福烤鸭店") == ""
+
+        assert strip_branch_name("四季民福(故宫店)") == "四季民福"
+        assert strip_branch_name("海底捞 国贸店") == "海底捞"
+        assert strip_branch_name("四季民福烤鸭店") == "四季民福烤鸭店"
+
+        assert branches_conflict("四季民福(故宫店)", "四季民福（王府井店）") is True
+        assert branches_conflict("四季民福(故宫店)", "四季民福（故宫分店）") is False
+        assert branches_conflict("四季民福(故宫店)", "四季民福") is False
+
+    @pytest.mark.asyncio
+    async def test_pg_find_restaurant_rejects_different_branch_merges_same_branch(self):
+        store = PostgresStore()
+        mock_cursor = AsyncMock()
+        mock_cursor.fetchone = AsyncMock(return_value=None)
+        mock_conn = MagicMock()
+        mock_cursor_ctx = MagicMock()
+        mock_cursor_ctx.__aenter__ = AsyncMock(return_value=mock_cursor)
+        mock_cursor_ctx.__aexit__ = AsyncMock(return_value=None)
+        mock_conn.cursor = MagicMock(return_value=mock_cursor_ctx)
+        store._conn = mock_conn
+
+        # 库里只有王府井店，查询故宫店不得误合并
+        mock_cursor.fetchall = AsyncMock(return_value=[
+            {"id": "r-wfj", "name": "四季民福（王府井店）", "city": "北京"},
+        ])
+        res_diff = await store.find_restaurant_by_name("四季民福(故宫店)", "北京")
+        assert res_diff is None
+
+        # 库里有故宫分店和王府井店，查询故宫店命中故宫分店
+        mock_cursor.fetchall = AsyncMock(return_value=[
+            {"id": "r-wfj", "name": "四季民福（王府井店）", "city": "北京"},
+            {"id": "r-gg", "name": "四季民福（故宫分店）", "city": "北京"},
+        ])
+        res_same = await store.find_restaurant_by_name("四季民福(故宫店)", "北京")
+        assert res_same is not None
+        assert res_same["id"] == "r-gg"
+
+
+class TestDishQuoteAttribution:
+    """菜品-原话归属核验：防两道菜原话对调"""
+
+    def test_attribution_normal_swapped_and_asr_garbled(self):
+        transcript = "先吃九转大肠，外焦里嫩非常推荐。再吃糟熘三白，鱼片太腥千万别点。"
+        peers = ["九转大肠", "糟熘三白"]
+
+        ok = check_dish_attribution("九转大肠", "外焦里嫩非常推荐", transcript, peers)
+        assert ok.verified and ok.dish_attributed is True
+
+        swapped_a = check_dish_attribution("九转大肠", "鱼片太腥千万别点", transcript, peers)
+        swapped_b = check_dish_attribution("糟熘三白", "外焦里嫩非常推荐", transcript, peers)
+        assert swapped_a.verified and swapped_a.dish_attributed is False
+        assert swapped_b.verified and swapped_b.dish_attributed is False
+
+        garbled = check_dish_attribution("完全乱码菜名", "鱼片太腥千万别点", transcript, peers)
+        assert garbled.verified and garbled.dish_attributed is None
+
+    def test_evaluator_reports_misattributed_swapped_quotes(self):
+        transcript = "先吃九转大肠，外焦里嫩非常推荐。再吃糟熘三白，鱼片太腥千万别点。"
+        samples = [{
+            "id": "swap_01",
+            "transcript_text": transcript,
+            "ground_truth": {"restaurants": [{"name": "示例鲁菜馆", "dishes": [
+                {"name": "九转大肠", "verdict": "推荐"},
+                {"name": "糟熘三白", "verdict": "踩雷"},
+            ]}]},
+        }]
+        preds = [ExtractionResult(restaurants=[ExtractedRestaurant(
+            name="示例鲁菜馆",
+            dishes=[
+                ExtractedDish(name="九转大肠", verdict="推荐", original_quote="鱼片太腥千万别点"),
+                ExtractedDish(name="糟熘三白", verdict="踩雷", original_quote="外焦里嫩非常推荐"),
+            ],
+        )], confidence=1.0)]
+
+        report = ExtractionEvaluator.evaluate_batch("mock", samples, preds)
+        assert report.faithfulness_rate == 1.0
+        assert report.sample_results[0].faithfulness.misattributed_quotes == 2
+        assert report.dish_attribution_rate == 0.0
+        assert "菜品-原话归属准确率" in report.to_markdown()

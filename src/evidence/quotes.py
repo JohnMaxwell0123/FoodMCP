@@ -11,7 +11,7 @@ LLM 抽取的 UP 主原话必须能在字幕里找到，才算可核对的证据
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
 from rapidfuzz import fuzz
@@ -35,6 +35,8 @@ class QuoteMatch:
     verified: bool  # 能在字幕中找到（精确或模糊）
     score: float = 0.0  # 0 ~ 100
     start_seconds: float | None = None  # 对上的字幕片段起点（秒），只有带时间轴的字幕才有
+    match_start: int = -1  # 原话在去标点字幕文本中的字符起点
+    dish_attributed: bool | None = None  # True=归属该菜，False=疑似串菜，None=未检测/无法判定
 
 
 def normalize(text: str) -> str:
@@ -60,8 +62,127 @@ def match_quote(quote: str, text: str) -> QuoteMatch:
     if len(quote) < MIN_QUOTE_CHARS or not clean_quote:
         return QuoteMatch(checked=False, verified=False)
 
-    score, _ = _search(clean_quote, normalize(text))
-    return QuoteMatch(checked=True, verified=score >= QUOTE_MATCH_THRESHOLD, score=score)
+    score, pos = _search(clean_quote, normalize(text))
+    return QuoteMatch(
+        checked=True,
+        verified=score >= QUOTE_MATCH_THRESHOLD,
+        score=score,
+        match_start=pos,
+    )
+
+
+def _dish_anchor_terms(dish_name: str) -> list[str]:
+    """提取用于字幕定位的菜名锚点（完整名、去括号名及长菜名的核心后缀词）"""
+    raw = (dish_name or "").strip()
+    if not raw:
+        return []
+    no_paren = re.sub(r"[（(][^()（）]*[）)]", "", raw).strip()
+    terms: list[str] = []
+    for candidate in (normalize(raw), normalize(no_paren)):
+        if len(candidate) >= 2 and candidate not in terms:
+            terms.append(candidate)
+    base = normalize(no_paren) or normalize(raw)
+    if len(base) >= 4:
+        for tail_len in (3, 2):
+            tail = base[-tail_len:]
+            if tail not in terms:
+                terms.append(tail)
+    return terms
+
+
+def _locate_dish_positions(dish_name: str, clean_text: str) -> list[int]:
+    """在去标点字幕文本中定位某道菜名出现的所有起点位置"""
+    if not clean_text:
+        return []
+    terms = _dish_anchor_terms(dish_name)
+    if not terms:
+        return []
+
+    positions: list[int] = []
+    # 优先用完整名/去括号名精确匹配；未命中再用核心后缀词；最后兜底模糊匹配
+    for term in terms[:2]:
+        start = 0
+        while True:
+            idx = clean_text.find(term, start)
+            if idx < 0:
+                break
+            positions.append(idx)
+            start = idx + 1
+        if positions:
+            return sorted(set(positions))
+
+    for term in terms[2:]:
+        start = 0
+        while True:
+            idx = clean_text.find(term, start)
+            if idx < 0:
+                break
+            positions.append(idx)
+            start = idx + 1
+        if positions:
+            return sorted(set(positions))
+
+    alignment = fuzz.partial_ratio_alignment(terms[0], clean_text)
+    if alignment.score >= 75.0:
+        return [alignment.dest_start]
+    return []
+
+
+def check_dish_attribution(
+    dish_name: str,
+    quote: str,
+    text: str,
+    peer_dish_names: list[str] | None = None,
+) -> QuoteMatch:
+    """
+    核验原话是否存在于字幕中，并检查原话在上下文窗口内是否确实归属该菜品（防串菜/张冠李戴）。
+    """
+    match = match_quote(quote, text)
+    if not match.checked or not match.verified or match.match_start < 0:
+        return match
+
+    clean_text = normalize(text)
+    self_positions = _locate_dish_positions(dish_name, clean_text)
+    if not self_positions:
+        return replace(match, dish_attributed=None)
+
+    self_norm = normalize(dish_name)
+    peer_positions: list[int] = []
+    seen_peers: set[str] = set()
+    for peer in peer_dish_names or []:
+        peer_norm = normalize(peer)
+        if not peer_norm or peer_norm == self_norm or peer_norm in seen_peers:
+            continue
+        seen_peers.add(peer_norm)
+        peer_positions.extend(_locate_dish_positions(peer, clean_text))
+
+    quote_pos = match.match_start
+    quote_end = quote_pos + len(normalize(quote))
+
+    # 原话内部直接点名该菜品
+    if any(quote_pos <= p < quote_end for p in self_positions):
+        return replace(match, dish_attributed=True)
+
+    pre_self = [p for p in self_positions if quote_pos - 260 <= p < quote_end]
+    pre_peer = [p for p in peer_positions if quote_pos - 260 <= p < quote_end]
+    best_self_pre = max(pre_self) if pre_self else None
+    best_peer_pre = max(pre_peer) if pre_peer else None
+
+    if best_self_pre is not None:
+        if best_peer_pre is None or best_self_pre >= best_peer_pre:
+            return replace(match, dish_attributed=True)
+        return replace(match, dish_attributed=False)
+
+    # 先夸/贬后点名的句式（如"太嫩了，这个清蒸鱼"），且此前窗口无其他菜名抢占
+    if best_peer_pre is None and any(quote_pos < p <= quote_end + 40 for p in self_positions):
+        return replace(match, dish_attributed=True)
+
+    if best_peer_pre is not None:
+        return replace(match, dish_attributed=False)
+
+    if not peer_positions:
+        return replace(match, dish_attributed=True)
+    return replace(match, dish_attributed=None)
 
 
 def locate_quote(quote: str, transcript: TranscriptResult | None) -> QuoteMatch:

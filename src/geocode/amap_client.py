@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any
 
 import httpx
@@ -45,6 +46,52 @@ def infer_city(text: str) -> str:
         if c in text:
             return c
     return ""
+
+
+_PAREN_BRANCH_RE = re.compile(r"[（(]\s*([^()（）]+?)\s*[）)]\s*$")
+_SEP_BRANCH_RE = re.compile(r"[\s\-—·]+([^\s\-—·()（）]{1,12}?(?:分店|总店|店))\s*$")
+
+
+def _normalize_branch_label(branch: str) -> str:
+    clean = re.sub(r"\s+", "", branch)
+    if clean.endswith("分店") and len(clean) > 2:
+        clean = clean[:-2] + "店"
+    return clean
+
+
+def extract_branch_name(name: str) -> str:
+    """从餐厅名称中提取明确的门店后缀（括号或空格/连字符分隔），无则返回空字符串"""
+    text = (name or "").strip()
+    if not text:
+        return ""
+    m = _PAREN_BRANCH_RE.search(text)
+    if m:
+        return _normalize_branch_label(m.group(1))
+    m = _SEP_BRANCH_RE.search(text)
+    if m:
+        return _normalize_branch_label(m.group(1))
+    return ""
+
+
+def strip_branch_name(name: str) -> str:
+    """去除餐厅名末尾的门店后缀，返回品牌主名（若去空则保留原名）"""
+    text = (name or "").strip()
+    if not text:
+        return ""
+    for pattern in (_PAREN_BRANCH_RE, _SEP_BRANCH_RE):
+        stripped = pattern.sub("", text).strip()
+        if stripped and stripped != text:
+            return stripped
+    return text
+
+
+def branches_conflict(name_a: str, name_b: str) -> bool:
+    """判断两家餐厅是否明确指向同一品牌下的不同分店"""
+    b_a = extract_branch_name(name_a)
+    b_b = extract_branch_name(name_b)
+    if not b_a or not b_b:
+        return False
+    return b_a != b_b and b_a not in b_b and b_b not in b_a
 
 
 @dataclass

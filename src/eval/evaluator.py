@@ -13,7 +13,7 @@ from typing import Any
 from loguru import logger
 from rapidfuzz import fuzz
 
-from src.evidence.quotes import match_quote
+from src.evidence.quotes import check_dish_attribution
 from src.models.entities import ExtractionResult
 
 # 规范化情感类别
@@ -55,6 +55,9 @@ class FaithfulnessMetrics:
     faithful_quotes: int = 0
     hallucinated_quotes: int = 0
     total_quotes: int = 0
+    attributed_quotes: int = 0
+    misattributed_quotes: int = 0
+    attribution_rate: float = 1.0
 
 
 @dataclass
@@ -92,9 +95,10 @@ class EvalReport:
     sentiment_macro_f1: float
     sentiment_confusion_matrix: dict[str, dict[str, int]]
     false_recommendation_rate: float
-    # 保真度
+    # 保真度与归属
     faithfulness_rate: float
     hallucination_rate: float
+    dish_attribution_rate: float = 1.0
     # 明细
     sample_results: list[SampleEvalResult] = field(default_factory=list)
 
@@ -142,6 +146,7 @@ class EvalReport:
             "",
             f"- **原文引用保真率 (Faithful Quotes)**: **{self.faithfulness_rate * 100:.2f}%**",
             f"- **大模型虚构原话幻觉率 (Hallucination Rate)**: {self.hallucination_rate * 100:.2f}%",
+            f"- **菜品-原话归属准确率 (Dish Attribution)**: **{self.dish_attribution_rate * 100:.2f}%**",
             "",
             "---",
             "*(注：由 FoodMCP ExtractionEvaluator 自动化评测框架生成)*",
@@ -302,24 +307,38 @@ class ExtractionEvaluator:
             false_recommendation_rate=round(false_rec_rate, 4),
         )
 
-        # --- 4. 保真度与抗幻觉计算 ---
+        # --- 4. 保真度、抗幻觉与菜品-原话归属计算 ---
         # 与入库时的原话核验共用同一套规则（src/evidence/quotes.py），离线保真率与线上 quote_verified 同口径。
-        # 注意：只核验"这句话有没有说过"，不核验"是不是在说这道菜"。
         faithful_cnt = 0
         hallucinated_cnt = 0
+        attributed_cnt = 0
+        misattributed_cnt = 0
 
         for p_r in pred_restaurants:
+            dish_names = [d.name for d in p_r.dishes]
             for p_d in p_r.dishes:
-                match = match_quote(p_d.original_quote, transcript_text)
+                peers = [n for n in dish_names if n != p_d.name]
+                match = check_dish_attribution(
+                    dish_name=p_d.name,
+                    quote=p_d.original_quote,
+                    text=transcript_text,
+                    peer_dish_names=peers,
+                )
                 if not match.checked:
                     continue
                 if match.verified:
                     faithful_cnt += 1
+                    if match.dish_attributed is True:
+                        attributed_cnt += 1
+                    elif match.dish_attributed is False:
+                        misattributed_cnt += 1
                 else:
                     hallucinated_cnt += 1
 
         total_quotes = faithful_cnt + hallucinated_cnt
         faithfulness_rate = faithful_cnt / total_quotes if total_quotes > 0 else 1.0
+        total_attributed = attributed_cnt + misattributed_cnt
+        attribution_rate = attributed_cnt / total_attributed if total_attributed > 0 else 1.0
 
         faithfulness = FaithfulnessMetrics(
             faithfulness_rate=round(faithfulness_rate, 4),
@@ -327,6 +346,9 @@ class ExtractionEvaluator:
             faithful_quotes=faithful_cnt,
             hallucinated_quotes=hallucinated_cnt,
             total_quotes=total_quotes,
+            attributed_quotes=attributed_cnt,
+            misattributed_quotes=misattributed_cnt,
+            attribution_rate=round(attribution_rate, 4),
         )
 
         matched_rest_names = [(pr.name, gr["name"]) for pr, gr in matched_rest_pairs]
@@ -427,10 +449,15 @@ class ExtractionEvaluator:
         agg_macro_f1 = sum(active_agg_f1s) / len(active_agg_f1s) if active_agg_f1s else 1.0
         agg_false_rec_rate = total_false_rec / total_avoid if total_avoid else 0.0
 
-        # 保真度汇总
+        # 保真度与归属汇总
         total_quotes = sum(s.faithfulness.total_quotes for s in sample_results)
         total_faithful = sum(s.faithfulness.faithful_quotes for s in sample_results)
         overall_faithfulness = total_faithful / total_quotes if total_quotes else 1.0
+        total_attr = sum(s.faithfulness.attributed_quotes for s in sample_results)
+        total_misattr = sum(s.faithfulness.misattributed_quotes for s in sample_results)
+        overall_attr_rate = (
+            total_attr / (total_attr + total_misattr) if (total_attr + total_misattr) else 1.0
+        )
 
         return EvalReport(
             model_name=model_name,
@@ -449,5 +476,6 @@ class ExtractionEvaluator:
             false_recommendation_rate=round(agg_false_rec_rate, 4),
             faithfulness_rate=round(overall_faithfulness, 4),
             hallucination_rate=round(1.0 - overall_faithfulness, 4),
+            dish_attribution_rate=round(overall_attr_rate, 4),
             sample_results=sample_results,
         )

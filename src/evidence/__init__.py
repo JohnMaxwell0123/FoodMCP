@@ -11,6 +11,7 @@ from src.evidence.feedback import (
 )
 from src.evidence.quotes import (
     QuoteMatch,
+    check_dish_attribution,
     format_timestamp,
     locate_quote,
     match_quote,
@@ -23,6 +24,7 @@ __all__ = [
     "OUTCOME_TO_VERDICT",
     "QuoteMatch",
     "SponsorshipCheck",
+    "check_dish_attribution",
     "classify_dish",
     "detect_sponsorship",
     "diner_feedback_counts",
