@@ -464,6 +464,29 @@ class PostgresStore:
             )
             return await cur.fetchone()
 
+    async def update_up_credibility(self, up_master_id: str, score: float | None) -> None:
+        """写回离线计算出的 UP 主综合可信度分"""
+        async with self._conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE up_masters SET credibility_score = %s WHERE id = %s",
+                (score, up_master_id),
+            )
+
+    async def list_up_master_review_counts(self) -> list[dict]:
+        """列出全部 UP 主及其总评价数、商单评价数"""
+        sql = """
+            SELECT u.id, u.name,
+                   COUNT(r.id) AS total_reviews,
+                   COUNT(r.id) FILTER (WHERE COALESCE(r.is_sponsored, FALSE)) AS sponsored_reviews
+            FROM up_masters u
+            LEFT JOIN reviews r ON r.up_master_id = u.id
+            GROUP BY u.id, u.name
+            ORDER BY total_reviews DESC, u.name
+        """
+        async with self._conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(sql)
+            return await cur.fetchall()
+
     # =========================================================
     # 评价 CRUD
     # =========================================================

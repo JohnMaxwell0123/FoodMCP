@@ -128,6 +128,59 @@ def _locate_dish_positions(dish_name: str, clean_text: str) -> list[int]:
     return []
 
 
+def _assess_dish_attribution(
+    dish_name: str,
+    quote: str,
+    quote_pos: int,
+    clean_text: str,
+    peer_dish_names: list[str] | None = None,
+) -> bool | None:
+    """基于菜名锚点与原话位置窗口判断原话是否归属该菜品"""
+    if quote_pos < 0 or not clean_text or not dish_name:
+        return None
+
+    self_positions = _locate_dish_positions(dish_name, clean_text)
+    if not self_positions:
+        return None
+
+    self_norm = normalize(dish_name)
+    peer_positions: list[int] = []
+    seen_peers: set[str] = set()
+    for peer in peer_dish_names or []:
+        peer_norm = normalize(peer)
+        if not peer_norm or peer_norm == self_norm or peer_norm in seen_peers:
+            continue
+        seen_peers.add(peer_norm)
+        peer_positions.extend(_locate_dish_positions(peer, clean_text))
+
+    quote_end = quote_pos + len(normalize(quote))
+
+    # 原话内部直接点名该菜品
+    if any(quote_pos <= p < quote_end for p in self_positions):
+        return True
+
+    pre_self = [p for p in self_positions if quote_pos - 260 <= p < quote_end]
+    pre_peer = [p for p in peer_positions if quote_pos - 260 <= p < quote_end]
+    best_self_pre = max(pre_self) if pre_self else None
+    best_peer_pre = max(pre_peer) if pre_peer else None
+
+    if best_self_pre is not None:
+        if best_peer_pre is None or best_self_pre >= best_peer_pre:
+            return True
+        return False
+
+    # 先夸/贬后点名的句式（如"太嫩了，这个清蒸鱼"），且此前窗口无其他菜名抢占
+    if best_peer_pre is None and any(quote_pos < p <= quote_end + 40 for p in self_positions):
+        return True
+
+    if best_peer_pre is not None:
+        return False
+
+    if not peer_positions:
+        return True
+    return None
+
+
 def check_dish_attribution(
     dish_name: str,
     quote: str,
@@ -141,60 +194,38 @@ def check_dish_attribution(
     if not match.checked or not match.verified or match.match_start < 0:
         return match
 
-    clean_text = normalize(text)
-    self_positions = _locate_dish_positions(dish_name, clean_text)
-    if not self_positions:
-        return replace(match, dish_attributed=None)
-
-    self_norm = normalize(dish_name)
-    peer_positions: list[int] = []
-    seen_peers: set[str] = set()
-    for peer in peer_dish_names or []:
-        peer_norm = normalize(peer)
-        if not peer_norm or peer_norm == self_norm or peer_norm in seen_peers:
-            continue
-        seen_peers.add(peer_norm)
-        peer_positions.extend(_locate_dish_positions(peer, clean_text))
-
-    quote_pos = match.match_start
-    quote_end = quote_pos + len(normalize(quote))
-
-    # 原话内部直接点名该菜品
-    if any(quote_pos <= p < quote_end for p in self_positions):
-        return replace(match, dish_attributed=True)
-
-    pre_self = [p for p in self_positions if quote_pos - 260 <= p < quote_end]
-    pre_peer = [p for p in peer_positions if quote_pos - 260 <= p < quote_end]
-    best_self_pre = max(pre_self) if pre_self else None
-    best_peer_pre = max(pre_peer) if pre_peer else None
-
-    if best_self_pre is not None:
-        if best_peer_pre is None or best_self_pre >= best_peer_pre:
-            return replace(match, dish_attributed=True)
-        return replace(match, dish_attributed=False)
-
-    # 先夸/贬后点名的句式（如"太嫩了，这个清蒸鱼"），且此前窗口无其他菜名抢占
-    if best_peer_pre is None and any(quote_pos < p <= quote_end + 40 for p in self_positions):
-        return replace(match, dish_attributed=True)
-
-    if best_peer_pre is not None:
-        return replace(match, dish_attributed=False)
-
-    if not peer_positions:
-        return replace(match, dish_attributed=True)
-    return replace(match, dish_attributed=None)
+    attributed = _assess_dish_attribution(
+        dish_name=dish_name,
+        quote=quote,
+        quote_pos=match.match_start,
+        clean_text=normalize(text),
+        peer_dish_names=peer_dish_names,
+    )
+    return replace(match, dish_attributed=attributed)
 
 
-def locate_quote(quote: str, transcript: TranscriptResult | None) -> QuoteMatch:
+def locate_quote(
+    quote: str,
+    transcript: TranscriptResult | None,
+    *,
+    dish_name: str = "",
+    peer_dish_names: list[str] | None = None,
+) -> QuoteMatch:
     """
-    在字幕中定位原话
+    在字幕中定位原话；传入 dish_name 时同步执行菜品归属核验（防串菜）。
 
-    有时间轴时返回对上的字幕片段起点；只有纯文本时退化为 match_quote。
+    有时间轴时返回对上的字幕片段起点；只有纯文本时退化为 match_quote / check_dish_attribution。
     """
     if transcript is None:
         return QuoteMatch(checked=False, verified=False)
     if not transcript.segments:
-        return match_quote(quote, transcript.to_full_text())
+        text = transcript.to_full_text()
+        if not dish_name:
+            return match_quote(quote, text)
+        m = check_dish_attribution(dish_name, quote, text, peer_dish_names)
+        if m.dish_attributed is False:
+            return replace(m, verified=False, start_seconds=None)
+        return m
 
     quote = quote.strip()
     clean_quote = normalize(quote)
@@ -213,16 +244,43 @@ def locate_quote(quote: str, transcript: TranscriptResult | None) -> QuoteMatch:
         parts.append(clean)
         cursor += len(clean)
 
-    score, pos = _search(clean_quote, "".join(parts))
+    clean_joined = "".join(parts)
+    score, pos = _search(clean_quote, clean_joined)
     if score < QUOTE_MATCH_THRESHOLD:
-        return QuoteMatch(checked=True, verified=False, score=score)
+        return QuoteMatch(checked=True, verified=False, score=score, match_start=pos)
+
+    attributed: bool | None = None
+    if dish_name:
+        attributed = _assess_dish_attribution(
+            dish_name=dish_name,
+            quote=quote,
+            quote_pos=pos,
+            clean_text=clean_joined,
+            peer_dish_names=peer_dish_names,
+        )
+        if attributed is False:
+            return QuoteMatch(
+                checked=True,
+                verified=False,
+                score=score,
+                start_seconds=None,
+                match_start=pos,
+                dish_attributed=False,
+            )
 
     start_seconds = None
     for offset, seg_start in offsets:
         if offset > pos:
             break
         start_seconds = seg_start
-    return QuoteMatch(checked=True, verified=True, score=score, start_seconds=start_seconds)
+    return QuoteMatch(
+        checked=True,
+        verified=True,
+        score=score,
+        start_seconds=start_seconds,
+        match_start=pos,
+        dish_attributed=attributed,
+    )
 
 
 def format_timestamp(seconds: float | None) -> str:

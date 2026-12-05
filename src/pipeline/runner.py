@@ -341,6 +341,7 @@ class PipelineRunner:
 
             await self.neo4j.merge_restaurant(restaurant)
 
+            dish_names = [d.name for d in ext_rest.dishes]
             for ext_dish in ext_rest.dishes:
                 # 存储菜品
                 sentiment_map = {"推荐": 0.8, "一般": 0.0, "踩雷": -0.8}
@@ -365,9 +366,16 @@ class PipelineRunner:
                     if k in ("taste", "texture", "portion", "presentation", "value")
                 })
 
-                match = locate_quote(ext_dish.original_quote, transcript)
+                match = locate_quote(
+                    ext_dish.original_quote,
+                    transcript,
+                    dish_name=ext_dish.name,
+                    peer_dish_names=[n for n in dish_names if n != ext_dish.name],
+                )
                 if match.verified:
                     verified_count += 1
+                elif match.dish_attributed is False:
+                    logger.info(f"原话疑似串菜归属不符（标记为未核验）: {ext_dish.name}")
                 else:
                     logger.info(f"原话未能在字幕中找到（标记为未核验）: {ext_dish.name}")
 

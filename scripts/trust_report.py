@@ -26,8 +26,22 @@ if sys.platform == "win32":
 
 import click
 
-from src.evidence.credibility import leave_one_out_agreement
+from src.evidence.credibility import compute_up_credibility, leave_one_out_agreement
 from src.evidence.feedback import north_star, summarize_up_feedback
+
+
+async def _safe_call_list(pg, method_name: str) -> list[dict]:
+    try:
+        getter = getattr(pg, method_name, None)
+        if callable(getter):
+            res = getter()
+            if inspect.isawaitable(res):
+                res = await res
+            if isinstance(res, list):
+                return res
+    except Exception:
+        pass
+    return []
 
 
 async def build_report(pg) -> dict:
@@ -36,18 +50,42 @@ async def build_report(pg) -> dict:
     total, verified = stats["total"], stats["verified"]
     sponsored = stats.get("sponsored", 0)
     rows = await pg.get_feedback_rows()
+    shared_rows = await _safe_call_list(pg, "get_shared_dish_reviews")
+    up_counts = await _safe_call_list(pg, "list_up_master_review_counts")
 
-    shared_rows: list[dict] = []
-    try:
-        getter = getattr(pg, "get_shared_dish_reviews", None)
-        if callable(getter):
-            res = getter()
-            if inspect.isawaitable(res):
-                res = await res
-            if isinstance(res, list):
-                shared_rows = res
-    except Exception:
-        shared_rows = []
+    up_index: dict[str, dict] = {}
+    for u in up_counts:
+        uid = str(u["id"])
+        up_index[uid] = {
+            "id": uid,
+            "name": u.get("name", ""),
+            "total_reviews": int(u.get("total_reviews") or 0),
+            "sponsored_reviews": int(u.get("sponsored_reviews") or 0),
+        }
+    if not up_index:
+        for r in [*rows, *shared_rows]:
+            uid = str(r.get("up_master_id") or "")
+            if uid and uid not in up_index:
+                up_index[uid] = {
+                    "id": uid,
+                    "name": r.get("up_name", ""),
+                    "total_reviews": 0,
+                    "sponsored_reviews": 0,
+                }
+
+    credibility_list = []
+    for u in up_index.values():
+        cred = compute_up_credibility(
+            rows,
+            shared_rows,
+            u["id"],
+            total_reviews=u["total_reviews"],
+            sponsored_reviews=u["sponsored_reviews"],
+        )
+        credibility_list.append({"up_master_id": u["id"], "up": u["name"], **cred})
+    credibility_list.sort(
+        key=lambda c: (c["score"] is None, -(c["score"] or 0.0), -(c["diner_reports"] + c["peer_shared_dishes"]), c["up"])
+    )
 
     verifiable: dict = {
         "reviews": total,
@@ -62,6 +100,7 @@ async def build_report(pg) -> dict:
         "north_star": north_star(rows),
         "up_feedback": summarize_up_feedback(rows),
         "peer_agreement": leave_one_out_agreement(shared_rows),
+        "credibility": credibility_list,
     }
 
 
@@ -109,11 +148,21 @@ def render_report(report: dict) -> str:
         for c in up["by_cuisine"]:
             lines.append(f"    - {c['cuisine']}: {c['agreement_rate']}（{c['shared_dishes']} 道）")
 
+    cred_list = report.get("credibility") or []
+    if cred_list:
+        lines += ["", "UP 主综合可信度（食客 0.7 + 同行校准 0.3，商单率独立披露）:"]
+        for c in cred_list:
+            score_str = f"{c['score']:.3f} [{c['basis']}]" if c["score"] is not None else "未计算（样本不足）"
+            lines.append(
+                f"  {c['up']}: {score_str} | 食客 {c['diner_reports']} 条 | "
+                f"同行 {c['peer_shared_dishes']} 道 | 商单率 {c['sponsored_rate'] * 100:.1f}%"
+            )
+
     lines.append("=" * 60)
     return "\n".join(lines)
 
 
-async def _run() -> None:
+async def _run(update_db: bool) -> None:
     from src.storage.pg_store import PostgresStore
 
     pg = PostgresStore()
@@ -121,15 +170,22 @@ async def _run() -> None:
     try:
         await pg.init_tables()  # 确保证据字段与反馈表已迁移
         report = await build_report(pg)
+        if update_db:
+            updated = 0
+            for c in report.get("credibility") or []:
+                await pg.update_up_credibility(c["up_master_id"], c["score"])
+                updated += 1
+            click.echo(f"已更新 {updated} 位 UP 主的 credibility_score")
     finally:
         await pg.close()
     click.echo(render_report(report))
 
 
 @click.command()
-def main() -> None:
-    """输出可核对率、北极星与 UP 主一致率"""
-    asyncio.run(_run())
+@click.option("--update-db", is_flag=True, help="将合成的 credibility_score 写回 up_masters 表")
+def main(update_db: bool) -> None:
+    """输出可核对率、北极星、UP 主一致率与综合可信度"""
+    asyncio.run(_run(update_db))
 
 
 if __name__ == "__main__":

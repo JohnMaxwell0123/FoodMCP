@@ -1,7 +1,11 @@
 """证据层：原话核验、时间戳定位、多 UP 主证据汇总、餐后反馈汇总、菜系与来源可信"""
 
 from src.evidence.consensus import classify_dish, summarize_dishes
-from src.evidence.credibility import leave_one_out_agreement, leave_one_out_for_up
+from src.evidence.credibility import (
+    compute_up_credibility,
+    leave_one_out_agreement,
+    leave_one_out_for_up,
+)
 from src.evidence.cuisine import normalize_cuisine
 from src.evidence.feedback import (
     OUTCOME_TO_VERDICT,
@@ -26,6 +30,7 @@ __all__ = [
     "SponsorshipCheck",
     "check_dish_attribution",
     "classify_dish",
+    "compute_up_credibility",
     "detect_sponsorship",
     "diner_feedback_counts",
     "format_timestamp",

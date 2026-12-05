@@ -11,9 +11,13 @@ import pytest
 from scripts.trust_report import build_report, render_report
 from src.eval.evaluator import ExtractionEvaluator
 from src.evidence.consensus import classify_dish, summarize_dishes
-from src.evidence.credibility import leave_one_out_agreement, leave_one_out_for_up
+from src.evidence.credibility import (
+    compute_up_credibility,
+    leave_one_out_agreement,
+    leave_one_out_for_up,
+)
 from src.evidence.cuisine import normalize_cuisine
-from src.evidence.quotes import check_dish_attribution
+from src.evidence.quotes import check_dish_attribution, locate_quote
 from src.evidence.sponsorship import detect_sponsorship
 from src.extractor.schema_validator import SchemaValidator
 from src.geocode.amap_client import (
@@ -29,6 +33,8 @@ from src.models.entities import (
     ExtractionResult,
     Review,
     Sentiment,
+    SubtitleSegment,
+    TranscriptResult,
     VideoInfo,
     make_review_id,
 )
@@ -447,3 +453,203 @@ class TestDishQuoteAttribution:
         assert report.sample_results[0].faithfulness.misattributed_quotes == 2
         assert report.dish_attribution_rate == 0.0
         assert "菜品-原话归属准确率" in report.to_markdown()
+
+
+class TestPhase22GateAndCredibility:
+    """Phase 2.2：线上归属闸门、可信度合成、Eval 别名对齐与多 UP 主 CLI"""
+
+    def test_locate_quote_rejects_swapped_attribution_and_clears_timestamp(self):
+        transcript = TranscriptResult(
+            video_bvid="BV1swap",
+            source="ai",
+            segments=[
+                SubtitleSegment(start=10.0, end=15.0, text="先吃九转大肠，外焦里嫩非常推荐。"),
+                SubtitleSegment(start=35.0, end=40.0, text="再吃糟熘三白，鱼片太腥千万别点。"),
+            ],
+        )
+        peers = ["九转大肠", "糟熘三白"]
+        ok = locate_quote("外焦里嫩非常推荐", transcript, dish_name="九转大肠", peer_dish_names=peers)
+        assert ok.verified is True
+        assert ok.start_seconds == 10.0
+        assert ok.dish_attributed is True
+
+        swapped = locate_quote("鱼片太腥千万别点", transcript, dish_name="九转大肠", peer_dish_names=peers)
+        assert swapped.verified is False
+        assert swapped.start_seconds is None
+        assert swapped.dish_attributed is False
+
+    @pytest.mark.asyncio
+    async def test_pipeline_store_marks_swapped_quotes_unverified(self):
+        runner = PipelineRunner()
+        runner.pg = MagicMock()
+        runner.pg.find_up_master_by_uid = AsyncMock(return_value={"id": "up-1"})
+        runner.pg.upsert_up_master = AsyncMock()
+        runner.pg.find_restaurant_by_name = AsyncMock(return_value={"id": "rest-1"})
+        runner.pg.upsert_restaurant = AsyncMock()
+        runner.pg.update_restaurant_geo = AsyncMock()
+        runner.pg.upsert_dish = AsyncMock(side_effect=["d1", "d2"])
+        runner.pg.insert_review = AsyncMock()
+        runner.pg.refresh_dish_sentiment = AsyncMock(return_value=0.0)
+        runner.neo4j = MagicMock()
+        runner.neo4j.merge_up_master = AsyncMock()
+        runner.neo4j.merge_restaurant = AsyncMock()
+        runner.neo4j.merge_dish = AsyncMock()
+        runner.neo4j.create_review_relations = AsyncMock()
+        runner.amap.resolve_address = AsyncMock(return_value=None)
+        runner.llm.get_embedding = AsyncMock(return_value=[0.0])
+        runner.vector = MagicMock()
+
+        transcript = TranscriptResult(
+            video_bvid="BV1swap",
+            source="ai",
+            segments=[
+                SubtitleSegment(start=10.0, end=15.0, text="先吃九转大肠，外焦里嫩非常推荐。"),
+                SubtitleSegment(start=35.0, end=40.0, text="再吃糟熘三白，鱼片太腥千万别点。"),
+            ],
+        )
+        extraction = ExtractionResult(restaurants=[ExtractedRestaurant(
+            name="示例鲁菜馆",
+            location="北京",
+            dishes=[
+                ExtractedDish(name="九转大肠", verdict="推荐", original_quote="鱼片太腥千万别点"),
+                ExtractedDish(name="糟熘三白", verdict="踩雷", original_quote="外焦里嫩非常推荐"),
+            ],
+        )])
+        video = VideoInfo(bvid="BV1swap", title="北京探店", up_mid="100", up_name="老饕")
+
+        verified = await runner._store_extraction(video=video, extraction=extraction, city="北京", transcript=transcript)
+        assert verified == 0
+        saved = [c.args[0] for c in runner.pg.insert_review.call_args_list]
+        assert all(r.quote_verified is False and r.timestamp_seconds is None for r in saved)
+
+    def test_compute_up_credibility_synthesis_thresholds_and_cuisine_matrix(self):
+        # 样本不足返回 None
+        insufficient = compute_up_credibility(
+            [{"up_master_id": "u1", "up_verdict": "推荐", "diner_verdict": "推荐", "cuisine": "川菜"}],
+            [],
+            "u1",
+            total_reviews=4,
+            sponsored_reviews=1,
+        )
+        assert insufficient["score"] is None
+        assert insufficient["basis"] == "insufficient"
+        assert insufficient["sponsored_rate"] == 0.25
+
+        # 食客(3条, 2/3) + 同行(3道, 3/3) -> 0.7*(2/3) + 0.3*1.0 = 0.767
+        diner_rows = [
+            {"up_master_id": "u1", "up_verdict": "推荐", "diner_verdict": "推荐", "cuisine": "淮扬菜"},
+            {"up_master_id": "u1", "up_verdict": "推荐", "diner_verdict": "推荐", "cuisine": "江浙菜"},
+            {"up_master_id": "u1", "up_verdict": "推荐", "diner_verdict": "踩雷", "cuisine": "川菜"},
+        ]
+        shared_rows = [
+            {"dish_id": "d1", "up_master_id": "u1", "up_name": "甲", "sentiment": "推荐", "cuisine": "淮扬菜"},
+            {"dish_id": "d1", "up_master_id": "u2", "up_name": "乙", "sentiment": "推荐", "cuisine": "苏菜"},
+            {"dish_id": "d2", "up_master_id": "u1", "up_name": "甲", "sentiment": "推荐", "cuisine": "苏菜"},
+            {"dish_id": "d2", "up_master_id": "u2", "up_name": "乙", "sentiment": "推荐", "cuisine": "苏菜"},
+            {"dish_id": "d3", "up_master_id": "u1", "up_name": "甲", "sentiment": "踩雷", "cuisine": "苏菜"},
+            {"dish_id": "d3", "up_master_id": "u2", "up_name": "乙", "sentiment": "踩雷", "cuisine": "苏菜"},
+        ]
+        mixed = compute_up_credibility(diner_rows, shared_rows, "u1", total_reviews=10, sponsored_reviews=2)
+        assert mixed["basis"] == "diner_and_peer"
+        assert mixed["score"] == pytest.approx(round(0.7 * (2 / 3) + 0.3 * 1.0, 3))
+        assert mixed["sponsored_rate"] == 0.2
+        cuisines = {c["cuisine"]: c for c in mixed["by_cuisine"]}
+        assert cuisines["苏菜"]["score"] == 1.0
+        assert cuisines["川菜"]["score"] is None
+
+        # 仅同行校准 (>= 5 道)
+        more_shared = list(shared_rows) + [
+            {"dish_id": "d4", "up_master_id": "u1", "up_name": "甲", "sentiment": "推荐", "cuisine": "苏菜"},
+            {"dish_id": "d4", "up_master_id": "u2", "up_name": "乙", "sentiment": "推荐", "cuisine": "苏菜"},
+            {"dish_id": "d5", "up_master_id": "u1", "up_name": "甲", "sentiment": "推荐", "cuisine": "苏菜"},
+            {"dish_id": "d5", "up_master_id": "u2", "up_name": "乙", "sentiment": "踩雷", "cuisine": "苏菜"},
+        ]
+        peer_only = compute_up_credibility([], more_shared, "u1")
+        assert peer_only["basis"] == "peer_calibration_only"
+        assert peer_only["score"] == 0.8
+
+    @pytest.mark.asyncio
+    async def test_mcp_profile_surfaces_synthesized_credibility_when_qualified(self):
+        from unittest.mock import patch
+        from src.mcp_server.server import _get_up_taste_profile
+
+        mock_up = {"id": "u1", "name": "老饕甲", "bilibili_uid": "1001", "style_tags": []}
+        reviews = [
+            {"dish_id": f"d{i}", "dish_name": f"菜{i}", "restaurant_name": "示例苏菜馆",
+             "restaurant_city": "南京", "restaurant_cuisine": "淮扬菜", "sentiment": "推荐",
+             "raw_text": "不错", "video_bvid": "BV1", "created_at": "2025-05-01",
+             "quote_verified": True, "timestamp_seconds": 10.0, "is_sponsored": False}
+            for i in range(5)
+        ]
+        feedback_rows = [
+            {"report_id": f"m{i}", "up_master_id": "u1", "up_name": "老饕甲", "cuisine": "淮扬菜",
+             "up_verdict": "推荐", "diner_verdict": "推荐"}
+            for i in range(5)
+        ]
+        with patch("src.mcp_server.server.pg.find_up_master_by_name", new_callable=AsyncMock, return_value=mock_up), \
+             patch("src.mcp_server.server.pg.get_reviews_by_up_master", new_callable=AsyncMock, return_value=reviews), \
+             patch("src.mcp_server.server.pg.get_feedback_rows", new_callable=AsyncMock, return_value=feedback_rows), \
+             patch("src.mcp_server.server.pg.get_shared_dish_reviews", new_callable=AsyncMock, return_value=[]), \
+             patch("src.mcp_server.server.neo4j_store.get_up_master_graph", new_callable=AsyncMock, return_value={"evaluations": []}):
+            res = await _get_up_taste_profile({"up_name": "老饕甲"})
+
+        cred = res["up_master"]["credibility"]
+        assert isinstance(cred, dict)
+        assert cred["score"] == 1.0
+        assert cred["basis"] == "diner_feedback"
+        assert cred["by_cuisine"][0]["cuisine"] == "苏菜"
+
+    def test_evaluator_matches_asr_corrected_names_via_aliases(self):
+        samples = [{
+            "id": "alias_01",
+            "transcript_text": "无锡肉骨肚二十九一根 甜咸香很舒服 崔灿八十八 很酥很舒服",
+            "ground_truth": {"restaurants": [{"name": "二泉园老菜馆", "dishes": [
+                {"name": "无锡肉骨肚", "aliases": ["无锡肉骨头"], "verdict": "推荐"},
+                {"name": "崔灿", "aliases": ["脆鳝"], "verdict": "推荐"},
+            ]}]},
+        }]
+        preds = [ExtractionResult(restaurants=[ExtractedRestaurant(
+            name="二泉园老菜馆",
+            dishes=[
+                ExtractedDish(name="无锡肉骨头", verdict="推荐", original_quote="甜咸香很舒服"),
+                ExtractedDish(name="脆鳝", verdict="推荐", original_quote="很酥很舒服"),
+            ],
+        )], confidence=1.0)]
+
+        report = ExtractionEvaluator.evaluate_batch("mock", samples, preds)
+        assert report.dish_f1 == 1.0
+        assert report.sentiment_accuracy == 1.0
+
+    @pytest.mark.asyncio
+    async def test_pg_update_up_credibility_sql(self):
+        store = PostgresStore()
+        mock_cursor = AsyncMock()
+        mock_conn = MagicMock()
+        mock_cursor_ctx = MagicMock()
+        mock_cursor_ctx.__aenter__ = AsyncMock(return_value=mock_cursor)
+        mock_cursor_ctx.__aexit__ = AsyncMock(return_value=None)
+        mock_conn.cursor = MagicMock(return_value=mock_cursor_ctx)
+        store._conn = mock_conn
+
+        await store.update_up_credibility("u1", 0.85)
+        sql, params = mock_cursor.execute.call_args[0]
+        assert "UPDATE up_masters SET credibility_score = %s WHERE id = %s" in sql
+        assert params == (0.85, "u1")
+
+    def test_run_pipeline_cli_accepts_multiple_up_mids(self):
+        from unittest.mock import patch
+        from click.testing import CliRunner
+        from scripts.run_pipeline import main as pipeline_main
+
+        captured = {}
+
+        async def fake_run(up_mids, city, limit, skip_store, resume, max_retries):
+            captured["up_mids"] = up_mids
+
+        with patch("scripts.run_pipeline._run", side_effect=fake_run):
+            res = CliRunner().invoke(
+                pipeline_main,
+                ["--up-mid", "111", "--up-mid", "222", "--skip-store"],
+            )
+        assert res.exit_code == 0
+        assert captured["up_mids"] == (111, 222)

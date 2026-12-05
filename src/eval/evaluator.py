@@ -183,7 +183,12 @@ class ExtractionEvaluator:
             best_gt = None
             best_sim = 0.0
             for g_r in unmatched_gt_rest:
-                sim = fuzz.token_set_ratio(p_r.name.strip(), g_r["name"].strip())
+                candidates = [g_r["name"], *(g_r.get("aliases") or [])]
+                sim = max(
+                    fuzz.token_set_ratio(p_r.name.strip(), str(alias).strip())
+                    for alias in candidates
+                    if str(alias).strip()
+                )
                 if sim > best_sim:
                     best_sim = sim
                     best_gt = g_r
@@ -224,11 +229,17 @@ class ExtractionEvaluator:
                 p_name_clean = p_d.name.strip()
 
                 for g_d in unmatched_gt_dishes:
-                    g_name_clean = g_d["name"].strip()
-                    sim = fuzz.token_set_ratio(p_name_clean, g_name_clean)
-                    # 包含匹配加分
-                    if p_name_clean in g_name_clean or g_name_clean in p_name_clean:
-                        sim = max(sim, 85.0)
+                    candidates = [g_d["name"], *(g_d.get("aliases") or [])]
+                    sim = 0.0
+                    for alias in candidates:
+                        g_name_clean = str(alias).strip()
+                        if not g_name_clean:
+                            continue
+                        s = fuzz.token_set_ratio(p_name_clean, g_name_clean)
+                        # 包含匹配加分
+                        if p_name_clean in g_name_clean or g_name_clean in p_name_clean:
+                            s = max(s, 85.0)
+                        sim = max(sim, s)
 
                     if sim > best_sim:
                         best_sim = sim

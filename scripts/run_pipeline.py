@@ -47,15 +47,15 @@ def setup_logging() -> None:
 
 
 @click.command()
-@click.option("--up-mid", required=True, type=int, help="UP主的B站MID")
+@click.option("--up-mid", required=True, type=int, multiple=True, help="UP主的B站MID（可多次传入以批量采集）")
 @click.option("--city", default="", help="目标城市（用于数据标注）")
 @click.option("--limit", default=20, type=int, help="最大处理视频数")
 @click.option("--skip-store", is_flag=True, help="跳过数据库存储（调试模式）")
 @click.option("--resume/--no-resume", default=True, help="是否启用断点续传跳过已完成视频（默认启用）")
 @click.option("--max-retries", default=3, type=int, help="单视频最大重试次数")
-@click.option("--status", is_flag=True, help="仅查询该 UP主的历史任务处理状态统计")
+@click.option("--status", is_flag=True, help="仅查询指定 UP主的历史任务处理状态统计")
 def main(
-    up_mid: int,
+    up_mid: tuple[int, ...],
     city: str,
     limit: int,
     skip_store: bool,
@@ -70,10 +70,11 @@ def main(
         asyncio.run(_show_status(up_mid, limit))
         return
 
+    mids_str = ", ".join(str(m) for m in up_mid)
     logger.info("=" * 60)
     logger.info("B站探店视频 Pipeline")
-    logger.info(f"  UP主MID: {up_mid}")
-    logger.info(f"  目标城市: {city or '自动识别'}")
+    logger.info(f"  UP主MID: {mids_str}")
+    logger.info(f"  目标城市: {city or '自动识别（按餐厅推断）'}")
     logger.info(f"  最大视频数: {limit}")
     logger.info(f"  跳过存储: {skip_store}")
     logger.info(f"  断点续传: {resume}")
@@ -83,40 +84,41 @@ def main(
     asyncio.run(_run(up_mid, city, limit, skip_store, resume, max_retries))
 
 
-async def _show_status(up_mid: int, limit: int) -> None:
+async def _show_status(up_mids: tuple[int, ...], limit: int) -> None:
     """查询并展示指定 UP 主的历史任务状态"""
     from src.storage.pg_store import PostgresStore
 
     pg = PostgresStore()
     try:
         await pg.connect()
-        tasks = await pg.list_pipeline_tasks(up_mid=up_mid, limit=limit)
+        for mid in up_mids:
+            tasks = await pg.list_pipeline_tasks(up_mid=mid, limit=limit)
 
-        click.echo("\n" + "=" * 80)
-        click.echo(f"[UP主任务状态监控] MID: {up_mid} (共查询到 {len(tasks)} 条任务)")
-        click.echo("=" * 80)
+            click.echo("\n" + "=" * 80)
+            click.echo(f"[UP主任务状态监控] MID: {mid} (共查询到 {len(tasks)} 条任务)")
+            click.echo("=" * 80)
 
-        if not tasks:
-            click.echo("  暂无历史任务记录")
-        else:
-            for t in tasks:
-                st = t["status"]
-                icon = "[STORED]" if st in ("STORED", "done") else f"[{st}]"
-                err_info = f" (错误: {t['error_message']})" if t.get("error_message") else ""
-                click.echo(
-                    f"  {icon:<10} [{t['bvid']}] {t['title'][:32]:<32} "
-                    f"| 阶段: {t['stage']:<10} | 重试: {t['retry_count']} | "
-                    f"餐厅: {t['restaurant_count']} | 菜品: {t['dish_count']} | "
-                    f"原话可核对: {t.get('verified_quote_count') or 0}{err_info}"
-                )
+            if not tasks:
+                click.echo("  暂无历史任务记录")
+            else:
+                for t in tasks:
+                    st = t["status"]
+                    icon = "[STORED]" if st in ("STORED", "done") else f"[{st}]"
+                    err_info = f" (错误: {t['error_message']})" if t.get("error_message") else ""
+                    click.echo(
+                        f"  {icon:<10} [{t['bvid']}] {t['title'][:32]:<32} "
+                        f"| 阶段: {t['stage']:<10} | 重试: {t['retry_count']} | "
+                        f"餐厅: {t['restaurant_count']} | 菜品: {t['dish_count']} | "
+                        f"原话可核对: {t.get('verified_quote_count') or 0}{err_info}"
+                    )
 
-        click.echo("=" * 80)
+            click.echo("=" * 80)
     finally:
         await pg.close()
 
 
 async def _run(
-    up_mid: int,
+    up_mids: tuple[int, ...],
     city: str,
     limit: int,
     skip_store: bool,
@@ -133,21 +135,26 @@ async def _run(
         if not skip_store:
             await runner.init_stores()
 
-        tasks = await runner.run(
-            up_mid=up_mid,
-            city=city,
-            limit=limit,
-            skip_store=skip_store,
-            resume=resume,
-            max_retries=max_retries,
-        )
+        all_tasks = []
+        for idx, mid in enumerate(up_mids):
+            tasks = await runner.run(
+                up_mid=mid,
+                city=city,
+                limit=limit,
+                skip_store=skip_store,
+                resume=resume,
+                max_retries=max_retries,
+            )
+            all_tasks.extend(tasks)
+            if idx + 1 < len(up_mids):
+                await asyncio.sleep(2.0)
 
         # 打印汇总
         click.echo("\n" + "=" * 70)
         click.echo("[Pipeline Summary]")
         click.echo("=" * 70)
 
-        for task in tasks:
+        for task in all_tasks:
             if task.status == TaskStatus.STORED:
                 icon = "[STORED]"
             elif task.status == TaskStatus.SKIPPED:

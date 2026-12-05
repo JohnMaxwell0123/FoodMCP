@@ -27,7 +27,7 @@ from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
 from src.evidence.consensus import VERDICTS, classify_dish, summarize_dishes
-from src.evidence.credibility import leave_one_out_for_up
+from src.evidence.credibility import compute_up_credibility, leave_one_out_for_up
 from src.evidence.cuisine import normalize_cuisine
 from src.evidence.feedback import (
     OUTCOME_TO_VERDICT,
@@ -601,15 +601,20 @@ async def _get_up_taste_profile(args: dict) -> dict:
     avoided_dishes = [_quote_item(r) for r in by_verified if r["sentiment"] == "踩雷"][:8]
 
     # 食客吃完之后的反馈与这位 UP 主说法的一致率（第③层反向校准第②层的原始材料）
+    feedback_rows: list[dict[str, Any]] = []
     diner_feedback: dict[str, Any] = {"reports": 0, "note": "还没有餐后反馈"}
     try:
-        feedback = summarize_up_feedback(await pg.get_feedback_rows([up["id"]]))
-        if feedback:
-            diner_feedback = {k: v for k, v in feedback[0].items() if k != "up"}
+        raw_fb = await pg.get_feedback_rows([up["id"]])
+        if isinstance(raw_fb, list):
+            feedback_rows = raw_fb
+            feedback = summarize_up_feedback(feedback_rows)
+            if feedback:
+                diner_feedback = {k: v for k, v in feedback[0].items() if k != "up"}
     except Exception as e:
         logger.warning(f"读取餐后反馈失败: {e}")
 
     # 留一法同行一致率（第②b层校准信号：剔除商单后与其他 UP 主在共同菜品上的一致率）
+    shared_rows: list[dict[str, Any]] = []
     peer_agreement: dict[str, Any] = {
         "shared_dishes": 0,
         "agreement_rate": "N/A",
@@ -617,11 +622,23 @@ async def _get_up_taste_profile(args: dict) -> dict:
         "note": "暂无与其他 UP 主共同评价的菜品",
     }
     try:
-        shared_rows = await pg.get_shared_dish_reviews()
-        if isinstance(shared_rows, list):
+        raw_shared = await pg.get_shared_dish_reviews()
+        if isinstance(raw_shared, list):
+            shared_rows = raw_shared
             peer_agreement = leave_one_out_for_up(shared_rows, up["id"])
     except Exception as e:
         logger.warning(f"计算留一法同行一致率失败: {e}")
+
+    cred = compute_up_credibility(
+        feedback_rows,
+        shared_rows,
+        up["id"],
+        total_reviews=total_rev,
+        sponsored_reviews=sponsored_count,
+    )
+    credibility_field: dict[str, Any] | str = (
+        cred if cred["score"] is not None else f"未计算（{cred['note']}）"
+    )
 
     graph_extra = {}
     try:
@@ -634,7 +651,7 @@ async def _get_up_taste_profile(args: dict) -> dict:
         "up_master": {
             "name": up["name"],
             "bilibili_uid": up["bilibili_uid"],
-            "credibility": CREDIBILITY_NOT_COMPUTED,
+            "credibility": credibility_field,
             "style_tags": up.get("style_tags", []),
         },
         "overview": {

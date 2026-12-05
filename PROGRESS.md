@@ -2,12 +2,26 @@
 
 > **项目名称：** B站探店视频深度解析与 Agent MCP 服务
 > **最后更新：** 2026-12-05
-> **当前阶段：** Phase 2.1 — 同城分店消歧、菜品-原话归属核验与真实字幕评测基线（已完成）→ Phase 2.2 多 UP 主扩量与真实餐后反馈积累
-> **整体进度：** MVP 全链路打通；三库幂等写入、城市按餐厅推断、同城分店消歧、商单识别、菜系归一化、留一法同行一致率与菜品-原话归属核验均已上线；基于 4 份真实 B 站 AI 字幕跑出首份真实评测基线
+> **当前阶段：** Phase 2.2 — 线上归属闸门、第②层可信度合成与 7 支真实字幕扩量评测（已完成）→ Phase 2.3 Docker 三库真跑与真实反馈积累
+> **整体进度：** MVP 全链路打通；三库幂等写入、按餐厅推断城市、同城分店消歧、线上原话归属闸门、商单识别、菜系归一化、留一法同行一致率与第②层合成可信度已全面上线
 
 ---
 
 ## 🏗️ 已完成的工作
+
+### 2026-12-05 — Phase 2.2：线上归属闸门、第②层可信度合成与 7 支真实字幕评测
+
+**完成内容：** 把菜品-原话归属核验接入线上入库闸门，落地第②层综合可信度计算与持久化，为评测引擎补充 ASR 别名容错并在 7 支真实 AI 字幕上跑出基准报告；同步更新 `README.md` 与 `SUMMARY.md`。全套单元测试扩充至 **103/103 全部通过**。
+- [x] **线上原话归属闸门 (`src/evidence/quotes.py`, `src/pipeline/runner.py`)**：
+  - 抽取 `_assess_dish_attribution` 供离线评测与 `locate_quote` 共用；`PipelineRunner._store_extraction` 传入当前餐厅全部菜名，明确串菜/对调的原话强制标为 `quote_verified=False` 且不记录时间点。
+- [x] **第②层可信度合成与写回 (`src/evidence/credibility.py`, `src/storage/pg_store.py`, `src/mcp_server/server.py`, `scripts/trust_report.py`)**：
+  - 新增 `compute_up_credibility`：按食客一致率（0.7）+ 留一法同行一致率（0.3）合成总分与分菜系矩阵；商单率 `sponsored_rate` 独立披露不混入分数；样本不足时保持 `None`（MCP 仍返回"未计算（...）"）。
+  - `PostgresStore` 新增 `update_up_credibility` 与 `list_up_master_review_counts`；`trust_report.py` 支持 `--update-db` 写回数据库。
+- [x] **Eval 别名支持与 7 支真实字幕评测 (`src/eval/evaluator.py`)**：
+  - `ExtractionEvaluator` 支持金标准 `aliases`，避免 LLM 主动纠偏 ASR 谐音菜名时被字面匹配误扣分；
+  - 在本地 `data/eval/real_hard_cases.json` 扩充至 7 支真实 B 站 AI 字幕（含 3 条中插带货广告干扰），`deepseek-chat` 实测结果：Schema 合规率 **100.0%**、餐厅 F1 **100.00%**、菜品 F1 **97.14%**、情感准确率 **97.06%**、Macro-F1 **90.77%**、**踩雷误报推荐率 0.00%**（混淆矩阵：推荐 25/25、一般 6/6、踩雷 2/3）、原话保真率 **100.00%**、菜品归属率 **100.00%**（带货广告 0 条混入）。
+- [x] **多 UP 主批量采集 CLI (`scripts/run_pipeline.py`)**：支持多次传入 `--up-mid` 批量运行与状态查询。
+- [x] `tests/test_phase2_trust.py` 新增 7 个测试，全套 **103/103 通过**。
 
 ### 2026-12-05 — Phase 2.1：同城分店消歧、菜品-原话归属核验与真实字幕评测
 
