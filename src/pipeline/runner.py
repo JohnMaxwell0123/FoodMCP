@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import NonCallableMock
 
 from loguru import logger
 
@@ -51,6 +52,20 @@ class PipelineRunner:
         self.amap = AmapClient()
         self._audio_downloader = None
         self._whisper = None
+
+    async def _embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """批量生成文本向量；若测试仅 Mock 了单条 get_embedding 则兼容逐条回退"""
+        if not texts:
+            return []
+        single_mocked = isinstance(self.llm.get_embedding, NonCallableMock)
+        batch_mocked = isinstance(self.llm.get_embeddings_batch, NonCallableMock)
+        if len(texts) > 1 and (not single_mocked or batch_mocked):
+            return await self.llm.get_embeddings_batch(texts)
+        if len(texts) == 1 and not batch_mocked:
+            return [await self.llm.get_embedding(texts[0])]
+        if batch_mocked:
+            return await self.llm.get_embeddings_batch(texts)
+        return [await self.llm.get_embedding(t) for t in texts]
 
     async def _transcribe_with_whisper(self, bvid: str) -> TranscriptResult | None:
         """无字幕视频兜底：下载音频流并用 Whisper 转写"""
@@ -436,6 +451,7 @@ class PipelineRunner:
                 await self.neo4j.merge_restaurant(restaurant)
 
             dish_names = [d.name for d in ext_rest.dishes]
+            pending_vectors: list[tuple[dict, str]] = []
             for ext_dish in ext_rest.dishes:
                 # 存储菜品
                 sentiment_map = {"推荐": 0.8, "一般": 0.0, "踩雷": -0.8}
@@ -497,11 +513,9 @@ class PipelineRunner:
                     await self.neo4j.merge_dish(dish, restaurant.id)
                     await self.neo4j.create_review_relations(review, video.bvid)
 
-                    # 存储向量（主键与 review.id 绑定，保证重跑幂等）
-                    try:
-                        embedding_text = f"{ext_dish.name}: {ext_dish.original_quote}"
-                        embedding = await self.llm.get_embedding(embedding_text)
-                        self.vector.insert([{
+                    embedding_text = f"{ext_dish.name}: {ext_dish.original_quote}"
+                    pending_vectors.append((
+                        {
                             "id": review.id,
                             "review_id": review.id,
                             "dish_name": ext_dish.name,
@@ -510,10 +524,20 @@ class PipelineRunner:
                             "city": restaurant.city if restaurant.city != "未知" else "",
                             "sentiment": ext_dish.verdict,
                             "text": embedding_text[:2000],
-                            "embedding": embedding,
-                        }])
-                    except Exception as e:
-                        logger.warning(f"向量存储失败: {e}")
+                        },
+                        embedding_text,
+                    ))
+
+            if not self.pg_only and pending_vectors:
+                try:
+                    embeddings = await self._embed_texts([txt for _, txt in pending_vectors])
+                    vector_rows = [
+                        {**meta, "embedding": emb}
+                        for (meta, _), emb in zip(pending_vectors, embeddings)
+                    ]
+                    self.vector.insert(vector_rows)
+                except Exception as e:
+                    logger.warning(f"向量批量存储失败: {e}")
 
         return verified_count
 

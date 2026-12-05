@@ -97,10 +97,14 @@ class AmapSettings(BaseSettings):
 
 
 class WhisperSettings(BaseSettings):
-    """Whisper ASR 配置"""
+    """Whisper ASR 配置（支持本地模型与 OpenAI 兼容云端音频转写 API）"""
 
+    provider: Literal["local", "api"] = "local"
     model: str = "large-v3-turbo"  # 推荐 large-v3-turbo (推理速度提升4x且显存低)，亦可选 large-v3 / medium / small
-    device: str = "cuda"
+    device: str = "auto"  # auto 自动探测 cuda/cpu，亦可显式指定 cuda / cpu
+    download_root: str = ""  # 本地模型权重缓存目录（可设至 E:\ModelCache\whisper 等非系统盘）
+    api_key: str = ""  # provider=api 时可选独立 Key，留空回退 OPENAI_API_KEY
+    api_base_url: str = ""  # provider=api 时的 OpenAI 兼容接口地址
 
     model_config = SettingsConfigDict(env_prefix="WHISPER_", extra="ignore")
 

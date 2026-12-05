@@ -798,3 +798,132 @@ class TestPhase23GuardsAndWhisperFallback:
         assert tasks[0].status.value == "STORED"
         assert tasks[0].transcript_source == "whisper"
         runner._transcribe_with_whisper.assert_called_once_with("BV_WHISPER")
+
+    def test_whisper_transcriber_auto_device_download_root_and_api_provider(self, tmp_path):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from src.transcriber.whisper_transcriber import WhisperTranscriber
+
+        audio_file = tmp_path / "BV_AUDIO_TEST.m4a"
+        audio_file.write_bytes(b"fake-m4a")
+        cache_dir = tmp_path / "transcripts"
+        weights_dir = tmp_path / "weights"
+
+        # 1) auto / cuda 在无 GPU 环境下安全降级为 cpu，并传递 download_root
+        local_tr = WhisperTranscriber(
+            model_name="small",
+            device="cuda",
+            cache_dir=cache_dir,
+            provider="local",
+            download_root=weights_dir,
+        )
+        fake_whisper = MagicMock()
+        fake_whisper.load_model.return_value = MagicMock()
+        with patch("torch.cuda.is_available", return_value=False), \
+             patch.dict("sys.modules", {"whisper": fake_whisper}):
+            assert local_tr._resolve_device() == "cpu"
+            local_tr._load_model()
+        fake_whisper.load_model.assert_called_once_with(
+            "small", device="cpu", download_root=str(weights_dir)
+        )
+        assert weights_dir.exists()
+
+        # 2) provider="api" 解析 verbose_json 分段并写入本地缓存
+        api_tr = WhisperTranscriber(
+            model_name="FunAudioLLM/SenseVoiceSmall",
+            cache_dir=cache_dir,
+            provider="api",
+            api_key="test-asr-key",
+            api_base_url="https://api.example.com/v1",
+        )
+        fake_resp = SimpleNamespace(
+            text="虚构脆皮烤鸡外皮酥脆",
+            segments=[SimpleNamespace(start=1.5, end=5.0, text="虚构脆皮烤鸡外皮酥脆")],
+        )
+        fake_client = MagicMock()
+        fake_client.audio.transcriptions.create.return_value = fake_resp
+        with patch("openai.OpenAI", return_value=fake_client) as mock_openai:
+            tr = api_tr.transcribe(audio_file)
+        assert tr.source == "asr_api"
+        assert len(tr.segments) == 1
+        assert tr.segments[0].start == 1.5
+        assert (cache_dir / "BV_AUDIO_TEST.json").exists()
+        assert mock_openai.call_args.kwargs["base_url"] == "https://api.example.com/v1"
+
+    def test_refresh_bilibili_cookie_updates_env_in_place(self, tmp_path):
+        from scripts.refresh_bilibili_cookie import update_env_credentials
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            "# B站凭据\nBILIBILI_SESSDATA=old_sess\nBILIBILI_BILI_JCT=old_jct\nLLM_MODEL=deepseek-chat\n",
+            encoding="utf-8",
+        )
+        update_env_credentials(
+            env_file,
+            {
+                "BILIBILI_SESSDATA": "new_sess",
+                "BILIBILI_BILI_JCT": "new_jct",
+                "BILIBILI_BUVID3": "new_buvid",
+            },
+        )
+        updated = env_file.read_text(encoding="utf-8")
+        assert "# B站凭据" in updated
+        assert "BILIBILI_SESSDATA=new_sess" in updated
+        assert "BILIBILI_BILI_JCT=new_jct" in updated
+        assert "BILIBILI_BUVID3=new_buvid" in updated
+        assert "LLM_MODEL=deepseek-chat" in updated
+        assert "old_sess" not in updated
+
+    @pytest.mark.asyncio
+    async def test_pipeline_batch_embeddings_single_vector_insert(self):
+        runner = PipelineRunner()
+        runner.pg = MagicMock()
+        runner.pg.find_up_master_by_uid = AsyncMock(return_value={"id": "up-batch"})
+        runner.pg.upsert_up_master = AsyncMock()
+        runner.pg.find_restaurant_by_name = AsyncMock(return_value=None)
+        runner.pg.upsert_restaurant = AsyncMock()
+        runner.pg.update_restaurant_geo = AsyncMock()
+        runner.pg.upsert_dish = AsyncMock(side_effect=["d-b1", "d-b2"])
+        runner.pg.insert_review = AsyncMock()
+        runner.pg.refresh_dish_sentiment = AsyncMock(return_value=0.8)
+
+        runner.neo4j = MagicMock()
+        runner.neo4j.merge_up_master = AsyncMock()
+        runner.neo4j.merge_restaurant = AsyncMock()
+        runner.neo4j.merge_dish = AsyncMock()
+        runner.neo4j.create_review_relations = AsyncMock()
+        runner.amap.resolve_address = AsyncMock(return_value=None)
+        runner.llm.get_embeddings_batch = AsyncMock(return_value=[[0.1, 0.2], [0.3, 0.4]])
+        runner.vector = MagicMock()
+
+        transcript = TranscriptResult(
+            video_bvid="BV_BATCH",
+            source="ai",
+            segments=[
+                SubtitleSegment(start=3.0, end=7.0, text="琥珀烧鸡外酥里嫩"),
+                SubtitleSegment(start=10.0, end=14.0, text="松子鱼酸甜可口"),
+            ],
+        )
+        extraction = ExtractionResult(restaurants=[
+            ExtractedRestaurant(
+                name="星河小厨",
+                location="北京海淀",
+                dishes=[
+                    ExtractedDish(name="琥珀烧鸡", verdict="推荐", original_quote="外酥里嫩"),
+                    ExtractedDish(name="松子鱼", verdict="推荐", original_quote="酸甜可口"),
+                ],
+            )
+        ])
+        video = VideoInfo(bvid="BV_BATCH", title="北京探店", up_mid="100", up_name="虚构食客")
+
+        verified = await runner._store_extraction(
+            video=video, extraction=extraction, city="北京", transcript=transcript
+        )
+        assert verified == 2
+        runner.llm.get_embeddings_batch.assert_called_once()
+        assert len(runner.llm.get_embeddings_batch.call_args.args[0]) == 2
+        runner.vector.insert.assert_called_once()
+        inserted_rows = runner.vector.insert.call_args.args[0]
+        assert len(inserted_rows) == 2
+        assert inserted_rows[0]["embedding"] == [0.1, 0.2]
+        assert inserted_rows[1]["embedding"] == [0.3, 0.4]

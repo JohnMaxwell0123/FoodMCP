@@ -159,3 +159,11 @@ class BilibiliClient:
         except Exception as e:
             logger.warning(f"获取视频 {bvid} 字幕信息失败: {e}")
             return {}
+
+    async def check_credential(self) -> bool:
+        """预检 B 站登录凭据是否有效（失效时 AI 字幕接口将返回空列表）"""
+        try:
+            return bool(await self.credential.check_valid())
+        except Exception as e:
+            logger.warning(f"检查 B 站凭据状态失败: {e}")
+            return False

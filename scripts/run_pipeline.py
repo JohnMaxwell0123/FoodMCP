@@ -179,6 +179,11 @@ async def _run(
     runner = PipelineRunner(pg_only=pg_only)
 
     try:
+        if not await runner.bilibili.check_credential():
+            logger.warning(
+                "B 站登录 Cookie 已失效，AI 字幕接口可能返回空列表；"
+                "可运行 python -m scripts.refresh_bilibili_cookie 扫码刷新 .env"
+            )
         if not skip_store:
             await runner.init_stores()
 

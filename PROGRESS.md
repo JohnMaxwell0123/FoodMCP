@@ -11,7 +11,11 @@
 
 ### 2026-12-06 — `--pg-only` 模式、真实三库探针通过与 5 UP 主北京实测闭环
 
-**完成内容：** 落地 `--pg-only` 与精准筛选参数（`--bvid`/`--keyword`/`--max-pages`），拉齐全部 5 个 Docker 镜像并跑通真实三库探针（`test_real_three_stores_roundtrip`），随后以 5 位在北京探店存在真实交集的 B 站 UP 主共 37 支视频（19 家餐厅、207 道菜品、260 条评价）完成小规模实采联调，定位并修复 4 项真实数据缺陷。全套单元测试扩展至 **115/115 通过**（含真实三库集成探针单独验证通过），收尾已执行 `docker compose stop` 释放全部容器内存。
+**完成内容：** 落地 `--pg-only` 与精准筛选参数（`--bvid`/`--keyword`/`--max-pages`），拉齐全部 5 个 Docker 镜像并跑通真实三库探针（`test_real_three_stores_roundtrip`），随后以 5 位在北京探店存在真实交集的 B 站 UP 主共 37 支视频（19 家餐厅、207 道菜品、260 条评价）完成小规模实采联调，定位并修复 4 项真实数据缺陷，并完成工作流底座升级（ASR 云端接口与 `auto` 设备降级、B 站扫码刷新 Cookie、按餐厅批量 Embedding）。全套单元测试扩展至 **118/118 通过**（含真实三库集成探针单独验证通过），收尾已执行 `docker compose stop` 释放全部容器内存。
+- [x] **工作流与模型底座升级 (`config/settings.py`, `src/transcriber/whisper_transcriber.py`, `scripts/refresh_bilibili_cookie.py`, `src/pipeline/runner.py`)**：
+  - **ASR 兜底升级**：`WhisperSettings` 新增 `WHISPER_PROVIDER`（支持 `local` / OpenAI 兼容云端 `api`）、`WHISPER_DEVICE=auto`（无 CUDA 时自动降级 `cpu` 防止崩溃）与 `WHISPER_DOWNLOAD_ROOT`（支持权重缓存迁至非系统盘如 `E:\ModelCache\whisper`）；
+  - **B 站凭据预检与官方扫码刷新**：`BilibiliClient.check_credential()` 在 `run_pipeline` 启动前预检登录态失效告警；新增 `scripts/refresh_bilibili_cookie.py` 基于 `bilibili_api.login_v2.QrCodeLogin` 终端扫码自动原位刷新 `.env`；
+  - **按餐厅批量 Embedding**：`PipelineRunner._store_extraction` 由逐道菜串行请求改为按餐厅批量调用 `get_embeddings_batch` 后单次 `vector.insert`。
 - [x] **轻量 `--pg-only` 模式与精准筛选 CLI (`src/pipeline/runner.py`, `scripts/run_pipeline.py`)**：
   - `PipelineRunner` 与 `run_pipeline.py` 新增 `--pg-only`（仅初始化/写入 PostgreSQL，跳过 Neo4j、Milvus 与 Embedding 调用，显著降低本地调试内存与 API 成本）；
   - 新增 `--bvid`（按指定 BV 号批量拉取元数据采集）、`--keyword`（在 `limit` 截断前按标题/简介二次过滤）与 `--max-pages` 参数，并保持与既有 CLI 调用完全向后兼容；
