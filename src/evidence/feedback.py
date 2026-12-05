@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from src.evidence.cuisine import normalize_cuisine
+
 # 工具入参 → 与 UP 主判定同一套标签
 OUTCOME_TO_VERDICT: dict[str, str] = {"liked": "推荐", "neutral": "一般", "disliked": "踩雷"}
 VERDICT_TO_OUTCOME: dict[str, str] = {v: k for k, v in OUTCOME_TO_VERDICT.items()}
@@ -42,7 +44,7 @@ def summarize_up_feedback(
         up["reports"] += 1
         up["agreed"] += agreed
         cuisine = up["by_cuisine"].setdefault(
-            row.get("cuisine") or "其他", {"reports": 0, "agreed": 0}
+            normalize_cuisine(row.get("cuisine") or ""), {"reports": 0, "agreed": 0}
         )
         cuisine["reports"] += 1
         cuisine["agreed"] += agreed

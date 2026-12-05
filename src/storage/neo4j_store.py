@@ -100,14 +100,17 @@ class Neo4jStore:
             MERGE (u)-[:探访 {video_bvid: $bvid}]->(r)
             MERGE (u)-[rev:评价 {review_id: $rev_id}]->(d)
             SET rev.sentiment=$sentiment, rev.raw_text=$raw_text,
-                rev.sentiment_score=$score, rev.video_bvid=$bvid
+                rev.sentiment_score=$score, rev.video_bvid=$bvid,
+                rev.is_sponsored=$is_sponsored, rev.sponsorship_signal=$sponsorship_signal
         """
         async with self._driver.session() as session:
             await session.run(query, up_id=review.up_master_id,
                 rest_id=review.restaurant_id, dish_id=review.dish_id,
                 rev_id=review.id, bvid=video_bvid,
                 sentiment=review.sentiment.value, raw_text=review.raw_text,
-                score=review.sentiment_score)
+                score=review.sentiment_score,
+                is_sponsored=review.is_sponsored,
+                sponsorship_signal=review.sponsorship_signal)
 
     async def find_highly_recommended(self, city: str, min_ups: int = 2, limit: int = 10) -> list[dict]:
         query = """
@@ -158,3 +161,23 @@ class Neo4jStore:
             "up_name": records[0]["up_name"] if records else "",
             "evaluations": records,
         }
+
+    async def get_up_pairwise_agreement(
+        self, up_master_id: str, min_shared: int = 3
+    ) -> list[dict]:
+        """查询指定 UP 主与其他 UP 主的两两共同评价菜品数与一致率（剔除商单）"""
+        query = """
+            MATCH (a:UPMaster {id: $uid})-[ra:评价]->(d:Dish)<-[rb:评价]-(b:UPMaster)
+            WHERE a.id <> b.id
+              AND COALESCE(ra.is_sponsored, false) = false
+              AND COALESCE(rb.is_sponsored, false) = false
+            WITH b, count(DISTINCT d) AS shared,
+                 sum(CASE WHEN ra.sentiment = rb.sentiment THEN 1 ELSE 0 END) AS agreed
+            WHERE shared >= $min_shared
+            RETURN b.id AS peer_id, b.name AS peer_name, shared,
+                   toFloat(agreed) / shared AS agreement
+            ORDER BY agreement DESC, shared DESC
+        """
+        async with self._driver.session() as session:
+            result = await session.run(query, uid=up_master_id, min_shared=min_shared)
+            return await result.data()

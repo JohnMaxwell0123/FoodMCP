@@ -273,8 +273,10 @@ async def test_get_up_taste_profile() -> None:
     assert result["overview"]["visited_cities"] == ["北京", "淮安"]
 
     cuisines = result["taste_profile"]["cuisine_preferences"]
-    assert cuisines[0]["cuisine"] == "淮扬菜"
+    assert cuisines[0]["cuisine"] == "苏菜"
     assert cuisines[0]["count"] == 2
+    assert result["overview"]["sponsored_reviews"] == 0
+    assert result["peer_agreement"]["shared_dishes"] == 0
 
     # 1/3 踩雷：只描述表达风格，不再出现"真实"之类的价值判断
     assert result["taste_profile"]["selectivity"] == "高（经常给出踩雷）"
@@ -502,3 +504,48 @@ async def test_restaurant_review_shows_diner_feedback() -> None:
     evidence = {d["dish"]: d["evidence"][0] for d in result["dishes"]}
     assert evidence["宝塔肉"]["diner_feedback"] == {"liked": 1, "neutral": 0, "disliked": 1}
     assert "diner_feedback" not in evidence["锅贴鱼片"]
+
+
+@pytest.mark.asyncio
+async def test_restaurant_review_separates_sponsored_and_profile_includes_peer_agreement() -> None:
+    """商单评价不计入共识但透明保留；UP 主画像返回留一法同行一致率"""
+    rest = {"id": "r1", "name": "示例私房菜", "city": "北京", "cuisine_type": "苏菜"}
+    reviews = [
+        {**_review("狮子头", "恰饭UP", "推荐", rid="rv-sp"), "is_sponsored": True, "sponsorship_signal": "商业合作"},
+    ]
+    with patch("src.mcp_server.server.pg.find_restaurant_by_name", new_callable=AsyncMock, return_value=rest), \
+         patch("src.mcp_server.server.pg.get_reviews_for_restaurant", new_callable=AsyncMock, return_value=reviews), \
+         patch("src.mcp_server.server.pg.get_outcomes_for_reviews", new_callable=AsyncMock, return_value=[]):
+        rest_result = await _get_restaurant_review({"restaurant_name": "示例私房菜"})
+
+    assert rest_result["evidence_levels"]["仅商单"] == 1
+    dish = rest_result["dishes"][0]
+    assert dish["up_count"] == 0
+    assert dish["evidence"] == []
+    assert dish["sponsored_evidence"][0]["is_sponsored"] is True
+    assert dish["sponsored_evidence"][0]["sponsorship_signal"] == "商业合作"
+
+    mock_up = {"id": "u-1", "name": "老饕甲", "bilibili_uid": "1001", "style_tags": []}
+    up_reviews = [
+        {"dish_id": "d1", "dish_name": "狮子头", "restaurant_name": "示例私房菜", "restaurant_city": "北京",
+         "restaurant_cuisine": "淮扬菜", "sentiment": "推荐", "raw_text": "不错", "video_bvid": "BV1",
+         "created_at": "2025-05-01", "quote_verified": True, "timestamp_seconds": 10.0, "is_sponsored": False},
+        {"dish_id": "d2", "dish_name": "红烧肉", "restaurant_name": "示例私房菜", "restaurant_city": "北京",
+         "restaurant_cuisine": "淮扬菜", "sentiment": "推荐", "raw_text": "赞助推荐", "video_bvid": "BV2",
+         "created_at": "2025-05-02", "quote_verified": True, "timestamp_seconds": 20.0, "is_sponsored": True},
+    ]
+    shared_rows = [
+        {"dish_id": "d1", "up_master_id": "u-1", "up_name": "老饕甲", "sentiment": "推荐", "cuisine": "淮扬菜"},
+        {"dish_id": "d1", "up_master_id": "u-2", "up_name": "老饕乙", "sentiment": "推荐", "cuisine": "淮扬菜"},
+    ]
+    with patch("src.mcp_server.server.pg.find_up_master_by_name", new_callable=AsyncMock, return_value=mock_up), \
+         patch("src.mcp_server.server.pg.get_reviews_by_up_master", new_callable=AsyncMock, return_value=up_reviews), \
+         patch("src.mcp_server.server.pg.get_feedback_rows", new_callable=AsyncMock, return_value=[]), \
+         patch("src.mcp_server.server.pg.get_shared_dish_reviews", new_callable=AsyncMock, return_value=shared_rows), \
+         patch("src.mcp_server.server.neo4j_store.get_up_master_graph", new_callable=AsyncMock, return_value={"evaluations": []}):
+        prof_result = await _get_up_taste_profile({"up_name": "老饕甲"})
+
+    assert prof_result["overview"]["sponsored_reviews"] == 1
+    assert prof_result["peer_agreement"]["shared_dishes"] == 1
+    assert prof_result["peer_agreement"]["agreement_rate"] == "100.0%"
+    assert prof_result["peer_agreement"]["by_cuisine"][0]["cuisine"] == "苏菜"

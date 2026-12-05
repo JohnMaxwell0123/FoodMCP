@@ -1,13 +1,30 @@
 # 📋 项目进度追踪
 
 > **项目名称：** B站探店视频深度解析与 Agent MCP 服务
-> **最后更新：** 2026-10-24
-> **当前阶段：** Phase 1.6 — 证据链、餐后反馈回写与可信度复盘（已完成）→ Phase 2 可信度
-> **整体进度：** MVP 全链路打通；证据链与餐后反馈回写通道已落地；来源可信仍在设计中，结果可信等待真实反馈数据
+> **最后更新：** 2026-12-05
+> **当前阶段：** Phase 2.0 — 数据写入幂等、跨城消歧与第②层来源可信基础（已完成）→ Phase 2.1 真实字幕评测与多 UP 主扩量
+> **整体进度：** MVP 全链路打通；证据链与餐后反馈回写通道已落地；三库幂等写入、城市按餐厅推断、商单识别、菜系归一化与留一法同行一致率已上线
 
 ---
 
 ## 🏗️ 已完成的工作
+
+### 2026-12-05 — Phase 2.0：写入幂等、跨城消歧与第②层来源可信基础
+
+**完成内容：** 在多 UP 主扩量前补齐数据可靠性前置条件，并落地第②层来源可信（②a 诚实 + ②b 校准基础）。新增 `tests/test_phase2_trust.py`，全套单元测试扩充至 **92/92 全部通过**。
+- [x] **三库写入幂等化**：
+  - `src/models/entities.py` 新增 `make_review_id(up_master_id, dish_id, video_bvid)`（基于 UUIDv5 确定性主键）及 `Review.is_sponsored` / `sponsorship_signal`；
+  - `PostgresStore.insert_review` 改为 `ON CONFLICT (id) DO UPDATE`，`VectorStore.insert` 改用 Milvus `upsert` 并以 `review.id` 为主键，重跑不再产生重复评价与重复向量。
+- [x] **按餐厅推断城市 & 防止跨城误合并**：
+  - `src/geocode/amap_client.py` 新增公共 `infer_city`；`PipelineRunner._infer_restaurant_city` 按"餐厅地址 → 视频标题 → 运行参数兜底"推断城市，避免 `--city 北京` 覆盖跨城探店餐厅；
+  - `PostgresStore.find_restaurant_by_name` 在已知城市时不再降级为跨城全局匹配，防止同名异店误合并。
+- [x] **②a 诚实：商业合作声明识别 (`src/evidence/sponsorship.py`)**：
+  - 扫描标题、简介与字幕中的赞助/商单/受邀声明，带否定词窗口避免将"无广""绝非商单""自费探店"误判；
+  - `summarize_dishes` / `classify_dish` 将商单评价排除出共识计票与红黑榜，仅商单菜品标为 `仅商单` / `sponsored_only`，同时在 MCP 返回值与 `CITATION_RULE` 中透明披露。
+- [x] **②b 校准基础：菜系归一化与留一法同行一致率**：
+  - `src/evidence/cuisine.py` 将自由文本菜系（如"淮扬菜""河鲜""潮汕牛肉火锅"）归一化至标准 `CuisineType`，并接入 `SchemaValidator`、`PipelineRunner`、餐后反馈与 UP 主画像；
+  - `src/evidence/credibility.py` 实现剔除商单后的 `leave_one_out_agreement`（平票跳过），`Neo4jStore` 新增 `get_up_pairwise_agreement` 两两共同评价查询；
+  - `get_up_taste_profile` 与 `scripts/trust_report.py` 集成 `peer_agreement`（标注仅作校准参考，不代表绝对真值）。
 
 ### 2026-10-24 — 餐后反馈回写：让北极星可以计算
 
@@ -373,12 +390,12 @@ foodrecomandation/
 - ~~**已解决**：LLM 调用失败的视频被标为 STORED 并被断点续传永久跳过 — 现标记 FAILED，下次运行自动重试~~
 - ~~**已解决**：字幕时间戳在交给 LLM 前被丢弃，"可跳转验证"无法成立 — 现由原话回查字幕得到时间点~~
 - ~~**已解决**：不传 `--city` 时向量库城市为空 — 现使用地理编码得到的城市~~
-- **评价写入不幂等**：重试或重跑会产生重复的评价与向量。读取侧已按"每位 UP 主一票"去重计票，检索结果也会去掉重复原话；存储侧待改用确定性 ID
-- **餐厅去重会跨城、跨分店合并**（`find_restaurant_by_name` 的全局匹配）
-- **城市是运行级参数**：UP 主跨城探店时会被标错城市；待按餐厅推断
+- ~~**已解决**：评价写入不幂等 — 已引入确定性 UUIDv5 主键（`make_review_id`），PG 改用 `ON CONFLICT (id) DO UPDATE`，Milvus 改用 `upsert`~~
+- ~~**已解决**：餐厅跨城误合并 & 城市仅作为运行级参数 — `find_restaurant_by_name` 已知城市时严格同城消歧；Pipeline 按餐厅地址与标题优先推断城市~~
+- ~~**已解决**：合作声明未落库 — 新增 `detect_sponsorship`（含否定词防误判），商单排除出共识但透明披露~~
+- **同城同名分店去重**：同城连锁分店（如"四季民福(故宫店)"与"(王府井店)"）在模糊匹配下仍有合并风险，待按门店后缀/坐标进一步区分
 - **保真度只核验"有没有说过"**，不核验"是不是在说这道菜"
 - **黄金集为合成样本**：踩雷全是明说的，测不出含蓄差评；待用真实字幕建立评测集
-- **合作声明识别**：视频简介已采集但未落库
 - **Whisper 兜底未接入**：无字幕视频直接标记 FAILED
 - **餐后反馈没有鉴权**：本地 stdio 部署下任何调用方都能写入；不传 `reporter_id` 时同一用户的重复反馈会重复计数。开放为远程服务前需要调用方身份与限流
 - **注意**：高频请求（连续多个 UP 主无间隔）仍可能触发 412，需保持 ≥2s 请求间隔

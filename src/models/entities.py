@@ -46,7 +46,19 @@ class CuisineType(str, Enum):
     DESSERT = "甜品"
     NOODLES = "面食"
     SNACK = "小吃"
+    NORTHEAST = "东北菜"
+    NORTHWEST = "西北菜"
+    YUNGUI = "云贵菜"
+    SOUTHEAST_ASIAN = "东南亚菜"
     OTHER = "其他"
+
+
+REVIEW_ID_NAMESPACE = uuid.UUID("7f3b5c1a-4b2e-4f8d-9c1a-2e6f8a0b3c4d")
+
+
+def make_review_id(up_master_id: str, dish_id: str, video_bvid: str) -> str:
+    """按 (UP主, 菜品, 视频) 生成确定性 36 字符 UUID，用于三库幂等写入"""
+    return str(uuid.uuid5(REVIEW_ID_NAMESPACE, f"{up_master_id}:{dish_id}:{video_bvid}"))
 
 
 # ============================================================
@@ -120,6 +132,8 @@ class Review(BaseModel):
     timestamp_seconds: float | None = Field(default=None, description="原话在视频中的秒数")
     quote_verified: bool = Field(default=False, description="原话能否在字幕中找到")
     video_published_at: str = Field(default="", description="视频发布日期 (YYYY-MM-DD)")
+    is_sponsored: bool = Field(default=False, description="视频是否含商业合作/推广声明")
+    sponsorship_signal: str = Field(default="", description="命中的合作声明线索")
     raw_text: str = Field(..., description="UP主原话")
     sentiment: Sentiment = Field(..., description="评价倾向")
     sentiment_score: float = Field(default=0.0, description="情绪分值 (-1.0~1.0)")

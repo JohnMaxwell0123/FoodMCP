@@ -12,6 +12,7 @@ import re
 
 from loguru import logger
 
+from src.evidence.cuisine import normalize_cuisine
 from src.models.entities import (
     ExtractionResult,
     ExtractedDish,
@@ -115,10 +116,13 @@ class SchemaValidator:
             # 处理菜品
             dishes = self._validate_dishes(raw.get("dishes", []))
 
+            raw_cuisine = str(raw.get("cuisine_type", "")).strip()
+            cuisine = normalize_cuisine(raw_cuisine) if raw_cuisine else ""
+
             restaurant = ExtractedRestaurant(
                 name=name,
                 location=str(raw.get("location", "")),
-                cuisine_type=str(raw.get("cuisine_type", "")),
+                cuisine_type=cuisine,
                 dishes=dishes,
                 overall_impression=str(raw.get("overall_impression", "")),
             )

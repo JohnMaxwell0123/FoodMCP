@@ -27,6 +27,8 @@ from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
 from src.evidence.consensus import VERDICTS, classify_dish, summarize_dishes
+from src.evidence.credibility import leave_one_out_for_up
+from src.evidence.cuisine import normalize_cuisine
 from src.evidence.feedback import (
     OUTCOME_TO_VERDICT,
     diner_feedback_counts,
@@ -60,6 +62,7 @@ CITATION_RULE = (
     "结果来自B站UP主的探店视频。向用户转述时请注明是哪位UP主、哪个视频"
     "（video_url 带时间点，可直接跳到原话）；quote_verified 为 false 表示原话未能在字幕中找到，"
     "只转述原话，不要据此下结论。"
+    "若 is_sponsored 为 true，该评价来自商业合作/推广视频，未计入共识，向用户转述时须如实披露。"
 )
 
 
@@ -242,14 +245,18 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
 
 def _source_fields(row: dict[str, Any]) -> dict[str, Any]:
-    """一条评价的出处：视频链接（带时间点）、发布日期、原话是否已核验"""
+    """一条评价的出处：视频链接（带时间点）、发布日期、原话是否已核验与商业合作标记"""
     seconds = row.get("timestamp_seconds")
-    return {
+    fields: dict[str, Any] = {
         "video_url": video_url(row.get("video_bvid", ""), seconds),
         "timestamp": format_timestamp(seconds),
         "published": row.get("video_published_at") or "",
         "quote_verified": bool(row.get("quote_verified")),
     }
+    if row.get("is_sponsored"):
+        fields["is_sponsored"] = True
+        fields["sponsorship_signal"] = row.get("sponsorship_signal") or ""
+    return fields
 
 
 def _dish_lists(summaries: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -388,7 +395,13 @@ async def _get_restaurant_review(args: dict) -> dict:
 
     reviews = await pg.get_reviews_for_restaurant(rest["id"])
     dishes = summarize_dishes(reviews)
-    await _attach_diner_feedback([e for d in dishes for e in d["evidence"]])
+    await _attach_diner_feedback(
+        [e for d in dishes for e in d["evidence"] + d.get("sponsored_evidence", [])]
+    )
+
+    levels: tuple[str, ...] = ("孤证", "共识", "争议")
+    if any(d["evidence_level"] == "仅商单" for d in dishes):
+        levels = (*levels, "仅商单")
 
     return {
         "restaurant": rest["name"],
@@ -398,7 +411,7 @@ async def _get_restaurant_review(args: dict) -> dict:
         "dish_count": len(dishes),
         "evidence_levels": {
             level: sum(1 for d in dishes if d["evidence_level"] == level)
-            for level in ("孤证", "共识", "争议")
+            for level in levels
         },
         "dishes": dishes,
     }
@@ -547,9 +560,10 @@ async def _get_up_taste_profile(args: dict) -> dict:
 
     cuisine_counts: dict[str, int] = {}
     for r in reviews:
-        c = r.get("restaurant_cuisine") or "其他"
+        c = normalize_cuisine(r.get("restaurant_cuisine") or "")
         cuisine_counts[c] = cuisine_counts.get(c, 0) + 1
     total_rev = len(reviews)
+    sponsored_count = sum(1 for r in reviews if r.get("is_sponsored"))
     cuisine_pref = [
         {"cuisine": c, "count": cnt, "percentage": f"{cnt / total_rev * 100:.1f}%"}
         for c, cnt in sorted(cuisine_counts.items(), key=lambda x: x[1], reverse=True)
@@ -595,6 +609,20 @@ async def _get_up_taste_profile(args: dict) -> dict:
     except Exception as e:
         logger.warning(f"读取餐后反馈失败: {e}")
 
+    # 留一法同行一致率（第②b层校准信号：剔除商单后与其他 UP 主在共同菜品上的一致率）
+    peer_agreement: dict[str, Any] = {
+        "shared_dishes": 0,
+        "agreement_rate": "N/A",
+        "by_cuisine": [],
+        "note": "暂无与其他 UP 主共同评价的菜品",
+    }
+    try:
+        shared_rows = await pg.get_shared_dish_reviews()
+        if isinstance(shared_rows, list):
+            peer_agreement = leave_one_out_for_up(shared_rows, up["id"])
+    except Exception as e:
+        logger.warning(f"计算留一法同行一致率失败: {e}")
+
     graph_extra = {}
     try:
         graph_data = await neo4j_store.get_up_master_graph(up["id"])
@@ -611,6 +639,7 @@ async def _get_up_taste_profile(args: dict) -> dict:
         },
         "overview": {
             "total_reviews": total_rev,
+            "sponsored_reviews": sponsored_count,
             "total_restaurants_visited": len(visited_restaurants),
             "visited_cities": sorted(visited_cities),
         },
@@ -625,10 +654,12 @@ async def _get_up_taste_profile(args: dict) -> dict:
                 "avoid_rate": f"{avoid_rate}%",
             },
         },
+        "peer_agreement": peer_agreement,
         "diner_feedback": diner_feedback,
         "how_to_read": (
             "selectivity 只描述这位UP主给出踩雷的频率（表达风格），不代表可信度。"
             "推荐率越高，单条'推荐'的区分度越低，可作为解读其评价的基线。"
+            "peer_agreement 是剔除商单后的留一法同行一致率，仅作校准参考，不代表绝对真值。"
             "diner_feedback 是食客吃完后的感受与这位UP主说法的一致率，按菜系拆分；"
             "反馈少时仅供参考。"
         ),

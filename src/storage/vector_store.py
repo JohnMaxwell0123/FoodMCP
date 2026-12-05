@@ -66,7 +66,7 @@ class VectorStore:
 
     def insert(self, data: list[dict]) -> None:
         """
-        插入向量数据
+        幂等写入向量数据（按主键 id 执行 upsert，避免管线重跑产生重复向量）
 
         data 中每条记录需包含: id, review_id, dish_name, restaurant_name,
         city, sentiment, text, embedding
@@ -83,9 +83,11 @@ class VectorStore:
             [d["text"] for d in data],
             [d["embedding"] for d in data],
         ]
-        self._collection.insert(entities)
+        self._collection.upsert(entities)
         self._collection.flush()
-        logger.info(f"Milvus 插入 {len(data)} 条记录")
+        logger.info(f"Milvus upsert {len(data)} 条记录")
+
+    upsert = insert
 
     def search(
         self,

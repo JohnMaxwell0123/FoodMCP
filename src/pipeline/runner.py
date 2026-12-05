@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import uuid
 from pathlib import Path
 
 from loguru import logger
@@ -22,16 +21,19 @@ from config.settings import settings
 from src.collector.bilibili_client import BilibiliClient
 from src.collector.subtitle_extractor import SubtitleExtractor
 from src.collector.video_filter import VideoFilter
+from src.evidence.cuisine import normalize_cuisine
 from src.evidence.quotes import format_timestamp, locate_quote, published_date
+from src.evidence.sponsorship import detect_sponsorship
 from src.extractor.llm_client import LLMClient
 from src.models.entities import (
     Dish, ExtractionResult, PipelineTask, Restaurant,
     Review, Sentiment, TaskStatus, TranscriptResult, UPMaster, VideoInfo, AspectReview,
+    make_review_id,
 )
 from src.storage.pg_store import PostgresStore
 from src.storage.neo4j_store import Neo4jStore
 from src.storage.vector_store import VectorStore
-from src.geocode.amap_client import AmapClient, normalize_city
+from src.geocode.amap_client import AmapClient, infer_city, normalize_city
 
 
 class PipelineRunner:
@@ -279,6 +281,15 @@ class PipelineRunner:
         """
         verified_count = 0
         video_date = published_date(video.publish_date)
+        sponsorship = detect_sponsorship(
+            title=video.title,
+            description=video.description,
+            transcript_text=transcript.to_full_text() if transcript else "",
+        )
+        if sponsorship.is_sponsored:
+            logger.info(
+                f"视频 {video.bvid} 检测到合作/推广声明 ({sponsorship.source}): {sponsorship.signal}"
+            )
 
         # 确保UP主存在
         up = UPMaster(bilibili_uid=video.up_mid, name=video.up_name)
@@ -289,14 +300,18 @@ class PipelineRunner:
         await self.neo4j.merge_up_master(up)
 
         for ext_rest in extraction.restaurants:
+            # 按餐厅地址/标题优先推断城市，避免全局 --city 标错跨城探店
+            rest_city = self._infer_restaurant_city(ext_rest.location, video.title, city)
+            cuisine = normalize_cuisine(ext_rest.cuisine_type)
+
             # 存储餐厅
             restaurant = Restaurant(
                 name=ext_rest.name,
-                city=city or "未知",
+                city=rest_city or "未知",
                 address=ext_rest.location,
-                cuisine_type=ext_rest.cuisine_type,
+                cuisine_type=cuisine,
             )
-            existing_rest = await self.pg.find_restaurant_by_name(ext_rest.name, city)
+            existing_rest = await self.pg.find_restaurant_by_name(ext_rest.name, rest_city)
             if existing_rest:
                 restaurant.id = existing_rest["id"]
             await self.pg.upsert_restaurant(restaurant)
@@ -305,7 +320,7 @@ class PipelineRunner:
             geo = await self.amap.resolve_address(
                 name=ext_rest.name,
                 location_hint=ext_rest.location,
-                city=city or self._guess_city_from_location(ext_rest.location),
+                city=rest_city,
             )
             if geo:
                 geo_city = normalize_city(geo.city)
@@ -357,6 +372,7 @@ class PipelineRunner:
                     logger.info(f"原话未能在字幕中找到（标记为未核验）: {ext_dish.name}")
 
                 review = Review(
+                    id=make_review_id(up.id, dish.id, video.bvid),
                     up_master_id=up.id,
                     dish_id=dish.id,
                     restaurant_id=restaurant.id,
@@ -365,6 +381,8 @@ class PipelineRunner:
                     timestamp_seconds=match.start_seconds,
                     quote_verified=match.verified,
                     video_published_at=video_date,
+                    is_sponsored=sponsorship.is_sponsored,
+                    sponsorship_signal=sponsorship.signal,
                     raw_text=ext_dish.original_quote,
                     sentiment=sentiment_enum,
                     sentiment_score=sentiment_map.get(ext_dish.verdict, 0.0),
@@ -376,12 +394,12 @@ class PipelineRunner:
                 await self.neo4j.merge_dish(dish, restaurant.id)
                 await self.neo4j.create_review_relations(review, video.bvid)
 
-                # 存储向量
+                # 存储向量（主键与 review.id 绑定，保证重跑幂等）
                 try:
                     embedding_text = f"{ext_dish.name}: {ext_dish.original_quote}"
                     embedding = await self.llm.get_embedding(embedding_text)
                     self.vector.insert([{
-                        "id": str(uuid.uuid4()),
+                        "id": review.id,
                         "review_id": review.id,
                         "dish_name": ext_dish.name,
                         "restaurant_name": ext_rest.name,
@@ -399,18 +417,21 @@ class PipelineRunner:
     @staticmethod
     def _guess_city_from_location(location: str) -> str:
         """从位置文本中提取城市名"""
-        known = [
-            "北京", "上海", "广州", "深圳", "杭州", "成都", "重庆",
-            "南京", "武汉", "西安", "长沙", "天津", "苏州", "厦门",
-            "青岛", "大连", "昆明", "贵阳", "南宁", "哈尔滨", "沈阳",
-            "郑州", "济南", "福州", "合肥", "南昌", "太原", "石家庄",
-            "长春", "兰州", "银川", "西宁", "海口", "乌鲁木齐",
-            "钦州", "柳州", "桂林", "北海", "澳门",
-        ]
-        for c in known:
-            if c in location:
-                return c
-        return ""
+        return infer_city(location)
+
+    @staticmethod
+    def _infer_restaurant_city(
+        ext_location: str,
+        video_title: str,
+        fallback_city: str,
+    ) -> str:
+        """按餐厅定位 → 视频标题 → 运行参数兜底的优先级推断城市"""
+        return (
+            infer_city(ext_location)
+            or infer_city(video_title)
+            or normalize_city(fallback_city)
+            or ""
+        )
 
     def _save_report(self, tasks: list[PipelineTask]) -> None:
         """保存 Pipeline 运行报告"""

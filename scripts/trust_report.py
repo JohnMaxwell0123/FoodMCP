@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import sys
 
 if sys.platform == "win32":
@@ -25,6 +26,7 @@ if sys.platform == "win32":
 
 import click
 
+from src.evidence.credibility import leave_one_out_agreement
 from src.evidence.feedback import north_star, summarize_up_feedback
 
 
@@ -32,15 +34,34 @@ async def build_report(pg) -> dict:
     """从已连接的 PostgresStore 计算可信度报告"""
     stats = await pg.get_verification_stats()
     total, verified = stats["total"], stats["verified"]
+    sponsored = stats.get("sponsored", 0)
     rows = await pg.get_feedback_rows()
+
+    shared_rows: list[dict] = []
+    try:
+        getter = getattr(pg, "get_shared_dish_reviews", None)
+        if callable(getter):
+            res = getter()
+            if inspect.isawaitable(res):
+                res = await res
+            if isinstance(res, list):
+                shared_rows = res
+    except Exception:
+        shared_rows = []
+
+    verifiable: dict = {
+        "reviews": total,
+        "verified": verified,
+        "rate": f"{verified / total * 100:.1f}%" if total else "N/A",
+    }
+    if sponsored:
+        verifiable["sponsored"] = sponsored
+
     return {
-        "verifiable": {
-            "reviews": total,
-            "verified": verified,
-            "rate": f"{verified / total * 100:.1f}%" if total else "N/A",
-        },
+        "verifiable": verifiable,
         "north_star": north_star(rows),
         "up_feedback": summarize_up_feedback(rows),
+        "peer_agreement": leave_one_out_agreement(shared_rows),
     }
 
 
@@ -54,6 +75,10 @@ def render_report(report: dict) -> str:
         "=" * 60,
         f"可核对率（领先指标）: {v['rate']}  "
         f"({v['verified']}/{v['reviews']} 条评价的原话能在字幕中找到)",
+    ]
+    if v.get("sponsored"):
+        lines.append(f"  其中含商业合作/推广声明 {v['sponsored']} 条（已排除出共识计票）")
+    lines += [
         "",
         f"北极星（照推荐去吃没有踩雷）: {ns['no_regret_rate']}",
         f"  餐后反馈 {ns['feedback_reports']} 次，"
@@ -70,6 +95,20 @@ def render_report(report: dict) -> str:
         lines.append(f"  {up['up']}: {up['agreement_rate']}，反馈 {up['reports']} 条{note}")
         for c in up["by_cuisine"]:
             lines.append(f"    - {c['cuisine']}: {c['agreement_rate']}（{c['reports']} 条）")
+
+    lines += ["", "UP 主留一法同行一致率（剔除商单，仅作校准参考）:"]
+    peer_list = report.get("peer_agreement") or []
+    if not peer_list:
+        lines.append("  暂无足够共同评价菜品")
+    for up in peer_list:
+        note = f"（{up['note']}）" if up.get("note") else ""
+        lines.append(
+            f"  {up['up']}: {up['agreement_rate']}，"
+            f"共同评价 {up['shared_dishes']} 道（一致 {up['agreed']} 道）{note}"
+        )
+        for c in up["by_cuisine"]:
+            lines.append(f"    - {c['cuisine']}: {c['agreement_rate']}（{c['shared_dishes']} 道）")
+
     lines.append("=" * 60)
     return "\n".join(lines)
 

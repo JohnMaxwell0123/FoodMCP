@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS reviews (
     timestamp_seconds DOUBLE PRECISION,
     quote_verified BOOLEAN DEFAULT FALSE,
     video_published_at VARCHAR(20) DEFAULT '',
+    is_sponsored BOOLEAN DEFAULT FALSE,
+    sponsorship_signal TEXT DEFAULT '',
     raw_text TEXT NOT NULL,
     sentiment VARCHAR(20) NOT NULL,
     sentiment_score DOUBLE PRECISION DEFAULT 0.0,
@@ -200,6 +202,10 @@ class PostgresStore:
                 ALTER TABLE reviews ADD COLUMN IF NOT EXISTS quote_verified BOOLEAN DEFAULT FALSE;
                 ALTER TABLE reviews
                     ADD COLUMN IF NOT EXISTS video_published_at VARCHAR(20) DEFAULT '';
+                ALTER TABLE reviews
+                    ADD COLUMN IF NOT EXISTS is_sponsored BOOLEAN DEFAULT FALSE;
+                ALTER TABLE reviews
+                    ADD COLUMN IF NOT EXISTS sponsorship_signal TEXT DEFAULT '';
                 ALTER TABLE pipeline_tasks
                     ADD COLUMN IF NOT EXISTS verified_quote_count INTEGER DEFAULT 0;
                 """
@@ -268,20 +274,37 @@ class PostgresStore:
             )
 
     async def find_restaurant_by_name(self, name: str, city: str = "") -> dict | None:
-        """按名称查找餐厅（优先精确匹配消歧，后降级模糊匹配）"""
+        """按名称查找餐厅（已知城市时严格同城消歧，不跨城误合并）"""
         clean_name = name.strip()
+        norm_city = normalize_city(city)
         async with self._conn.cursor(row_factory=dict_row) as cur:
-            # 1. 尝试同城精确匹配
-            if city and city != "未知":
+            if norm_city and norm_city != "未知":
+                # 1. 同城精确匹配
                 await cur.execute(
                     "SELECT * FROM restaurants WHERE name = %s AND city = %s LIMIT 1",
-                    (clean_name, city),
+                    (clean_name, norm_city),
                 )
                 row = await cur.fetchone()
                 if row:
                     return row
 
-            # 2. 尝试全局精确匹配
+                # 2. 兼容高德"XX市"或早期"未知"城市记录的精确匹配
+                await cur.execute(
+                    "SELECT * FROM restaurants WHERE name = %s AND city IN (%s, '未知', '') LIMIT 1",
+                    (clean_name, f"{norm_city}市"),
+                )
+                row = await cur.fetchone()
+                if row:
+                    return row
+
+                # 3. 同城模糊匹配（不降级到跨城，避免连锁/同名异店误合并）
+                await cur.execute(
+                    "SELECT * FROM restaurants WHERE name ILIKE %s AND city IN (%s, %s) LIMIT 1",
+                    (f"%{clean_name}%", norm_city, f"{norm_city}市"),
+                )
+                return await cur.fetchone()
+
+            # 未指定城市时才做全局匹配
             await cur.execute(
                 "SELECT * FROM restaurants WHERE name = %s LIMIT 1",
                 (clean_name,),
@@ -290,17 +313,6 @@ class PostgresStore:
             if row:
                 return row
 
-            # 3. 降级为同城模糊匹配
-            if city and city != "未知":
-                await cur.execute(
-                    "SELECT * FROM restaurants WHERE name ILIKE %s AND city = %s LIMIT 1",
-                    (f"%{clean_name}%", city),
-                )
-                row = await cur.fetchone()
-                if row:
-                    return row
-
-            # 4. 全局模糊匹配
             await cur.execute(
                 "SELECT * FROM restaurants WHERE name ILIKE %s LIMIT 1",
                 (f"%{clean_name}%",),
@@ -434,13 +446,26 @@ class PostgresStore:
     # =========================================================
 
     async def insert_review(self, review: Review) -> str:
-        """插入评价"""
+        """幂等写入评价（按确定性主键冲突更新）"""
         sql = """
             INSERT INTO reviews (id, up_master_id, dish_id, restaurant_id,
                                  video_bvid, timestamp, timestamp_seconds, quote_verified,
-                                 video_published_at, raw_text, sentiment,
-                                 sentiment_score, aspects)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                                 video_published_at, is_sponsored, sponsorship_signal,
+                                 raw_text, sentiment, sentiment_score, aspects)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+            ON CONFLICT (id) DO UPDATE SET
+                timestamp = EXCLUDED.timestamp,
+                timestamp_seconds = EXCLUDED.timestamp_seconds,
+                quote_verified = EXCLUDED.quote_verified,
+                video_published_at = COALESCE(
+                    NULLIF(EXCLUDED.video_published_at, ''), reviews.video_published_at
+                ),
+                is_sponsored = EXCLUDED.is_sponsored,
+                sponsorship_signal = EXCLUDED.sponsorship_signal,
+                raw_text = EXCLUDED.raw_text,
+                sentiment = EXCLUDED.sentiment,
+                sentiment_score = EXCLUDED.sentiment_score,
+                aspects = EXCLUDED.aspects
             RETURNING id
         """
         async with self._conn.cursor() as cur:
@@ -450,7 +475,8 @@ class PostgresStore:
                         review.id, review.up_master_id, review.dish_id,
                         review.restaurant_id, review.video_bvid, review.timestamp,
                         review.timestamp_seconds, review.quote_verified,
-                        review.video_published_at,
+                        review.video_published_at, review.is_sponsored,
+                        review.sponsorship_signal,
                         review.raw_text, review.sentiment.value, review.sentiment_score,
                         review.aspects.model_dump_json(),
                     ),
@@ -465,6 +491,7 @@ class PostgresStore:
         sql = """
             SELECT r.id, r.raw_text, r.sentiment, r.video_bvid, r.timestamp,
                    r.timestamp_seconds, r.quote_verified, r.video_published_at,
+                   r.is_sponsored, r.sponsorship_signal,
                    r.up_master_id, d.name AS dish_name, u.name AS up_name,
                    rest.name AS restaurant_name, rest.city AS restaurant_city,
                    rest.cuisine_type AS restaurant_cuisine
@@ -555,14 +582,38 @@ class PostgresStore:
             return await cur.fetchall()
 
     async def get_verification_stats(self) -> dict:
-        """全部评价中原话已核验的数量，用于计算可核对率"""
+        """全部评价中原话已核验及商业合作的数量，用于计算可核对率"""
         sql = """
-            SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE quote_verified) AS verified
+            SELECT COUNT(*) AS total,
+                   COUNT(*) FILTER (WHERE quote_verified) AS verified,
+                   COUNT(*) FILTER (WHERE is_sponsored) AS sponsored
             FROM reviews
         """
         async with self._conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(sql)
             return await cur.fetchone()
+
+    async def get_shared_dish_reviews(self) -> list[dict]:
+        """获取被至少两位非商单 UP 主共同评价过的菜品评价，用于留一法同行一致率"""
+        sql = """
+            SELECT r.dish_id, d.name AS dish_name, r.up_master_id, u.name AS up_name,
+                   r.sentiment, r.is_sponsored, r.video_published_at, r.created_at,
+                   rest.cuisine_type AS cuisine
+            FROM reviews r
+            JOIN dishes d ON r.dish_id = d.id
+            JOIN up_masters u ON r.up_master_id = u.id
+            JOIN restaurants rest ON r.restaurant_id = rest.id
+            WHERE COALESCE(r.is_sponsored, FALSE) = FALSE
+              AND r.dish_id IN (
+                  SELECT dish_id FROM reviews
+                  WHERE COALESCE(is_sponsored, FALSE) = FALSE
+                  GROUP BY dish_id
+                  HAVING COUNT(DISTINCT up_master_id) >= 2
+              )
+        """
+        async with self._conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(sql)
+            return await cur.fetchall()
 
     # =========================================================
     # 餐后反馈
